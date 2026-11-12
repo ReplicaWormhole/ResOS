@@ -9,6 +9,8 @@ workflow status.
 The [v2 plan](V2-PLAN.md) covers the workspace, selection, and coding harness
 milestones and their acceptance gates.
 
+The [to do list](TODO.md) collects product ideas awaiting refinement and scheduling.
+
 ```mermaid
 flowchart TD
     M00["M00 · Spec and behavioral baseline"]
