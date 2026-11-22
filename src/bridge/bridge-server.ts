@@ -1,10 +1,16 @@
+import { Buffer } from 'node:buffer';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import type { Project } from '../shared/desktop-api.js';
-import type { ChatJob, Conversation } from '../shared/notebook-api.js';
 import type { ChatService } from '../jobs/chat-service.js';
-
+import { locateMessage, revisionsOf } from '../shared/message-history.js';
+import type {
+  ChatJob,
+  Conversation,
+  MessageRevision,
+  Passage,
+} from '../shared/notebook-api.js';
 const identifier = /^[A-Za-z0-9_-]{1,128}$/;
 const maxBodyBytes = 64 * 1024;
 
@@ -43,6 +49,70 @@ interface BridgeRun {
   error?: string;
 }
 
+interface BridgeAnchor {
+  conversationId: string;
+  messageId: string;
+  revisionId: string;
+  startByte: number;
+  endByte: number;
+  quote: string;
+}
+
+function messageRevision(
+  conversation: Conversation,
+  messageId: string,
+  revisionId: string,
+): { id: string; revision: MessageRevision } | undefined {
+  const located = locateMessage(conversation, messageId);
+  if (
+    !located ||
+    ('status' in located.message &&
+      ['queued', 'running'].includes(located.message.status))
+  )
+    return undefined;
+  const revision = revisionsOf(located.message).find(
+    (entry) => entry.id === revisionId,
+  );
+  return revision ? { id: located.message.id, revision } : undefined;
+}
+
+function wireAnchor(
+  passage: Passage,
+  conversations: readonly Conversation[],
+): BridgeAnchor {
+  const parent = conversations.find(({ id }) => id === passage.conversationId);
+  const saved =
+    parent && messageRevision(parent, passage.messageId, passage.revisionId);
+  if (!saved) throw new Error('Stored discussion source cannot be resolved.');
+  const { text } = saved.revision;
+  return {
+    conversationId: passage.conversationId,
+    messageId: passage.messageId,
+    revisionId: passage.revisionId,
+    startByte: Buffer.byteLength(text.slice(0, passage.start), 'utf8'),
+    endByte: Buffer.byteLength(text.slice(0, passage.end), 'utf8'),
+    quote: passage.quote,
+  };
+}
+
+function byteOffsetToStringIndex(
+  text: string,
+  byteOffset: number,
+): number | undefined {
+  if (!Number.isSafeInteger(byteOffset) || byteOffset < 0) return undefined;
+  const bytes = Buffer.from(text, 'utf8');
+  if (byteOffset > bytes.length) return undefined;
+  if (
+    byteOffset > 0 &&
+    byteOffset < bytes.length &&
+    (bytes[byteOffset]! & 0xc0) === 0x80
+  )
+    return undefined;
+  const prefix = bytes.subarray(0, byteOffset).toString('utf8');
+  if (Buffer.byteLength(prefix, 'utf8') !== byteOffset) return undefined;
+  return prefix.length;
+}
+
 function equalToken(actual: string, expected: string): boolean {
   const left = Buffer.from(actual);
   const right = Buffer.from(expected);
@@ -58,7 +128,10 @@ function send(response: ServerResponse, status: number, body: unknown): void {
   response.end(JSON.stringify(body));
 }
 
-function snapshot(conversation: Conversation) {
+function snapshot(
+  conversation: Conversation,
+  conversations: readonly Conversation[],
+) {
   const messages: BridgeMessage[] = [];
   const runs: BridgeRun[] = [];
   for (const turn of conversation.turns) {
@@ -89,7 +162,23 @@ function snapshot(conversation: Conversation) {
       });
     }
   }
-  return { id: conversation.id, title: conversation.title, messages, runs };
+  const discussions = conversations
+    .filter(({ source }) => source?.conversationId === conversation.id)
+    .map((child) => ({
+      id: child.id,
+      title: child.title,
+      source: wireAnchor(child.source!, conversations),
+    }));
+  return {
+    id: conversation.id,
+    title: conversation.title,
+    messages,
+    runs,
+    ...(conversation.source
+      ? { source: wireAnchor(conversation.source, conversations) }
+      : {}),
+    discussions,
+  };
 }
 
 async function readJson(request: IncomingMessage): Promise<unknown> {
@@ -168,6 +257,15 @@ export class BridgeServer {
         send(response, 404, { error: 'Resource not found.' });
         return;
       }
+      if (
+        request.method === 'GET' &&
+        parts.length === 2 &&
+        parts[0] === 'v1' &&
+        parts[1] === 'capabilities'
+      ) {
+        send(response, 200, { features: ['discussions'] });
+        return;
+      }
       const projectIds = await this.options.token.projectIds();
       const projects = (await this.options.projects()).filter((project) =>
         projectIds.has(project.id),
@@ -207,19 +305,37 @@ export class BridgeServer {
         );
         return;
       }
+      const conversations = await this.options.chats.list(project.id);
       if (parts[3] !== 'conversations' || !parts[4]) {
         send(response, 404, { error: 'Resource not found.' });
         return;
       }
-      const conversation = (await this.options.chats.list(project.id)).find(
-        ({ id }) => id === parts[4],
-      );
+      const conversation = conversations.find(({ id }) => id === parts[4]);
       if (!conversation) {
         send(response, 404, { error: 'Conversation not found.' });
         return;
       }
       if (request.method === 'GET' && parts.length === 5) {
-        send(response, 200, snapshot(conversation));
+        send(response, 200, snapshot(conversation, conversations));
+        return;
+      }
+      if (
+        request.method === 'GET' &&
+        parts.length === 9 &&
+        parts[5] === 'messages' &&
+        parts[7] === 'revisions'
+      ) {
+        const saved = messageRevision(conversation, parts[6]!, parts[8]!);
+        if (!saved) {
+          send(response, 404, { error: 'Message revision not found.' });
+          return;
+        }
+        send(response, 200, {
+          id: saved.id,
+          revisionId: saved.revision.id,
+          role: saved.revision.author === 'user' ? 'user' : 'assistant',
+          source: saved.revision.text,
+        } satisfies BridgeMessage);
         return;
       }
       if (
@@ -297,6 +413,111 @@ export class BridgeServer {
             /question of at most|Enter a question/.test(error.message)
           ) {
             send(response, 400, { error: error.message });
+          } else {
+            throw error;
+          }
+        }
+        return;
+      }
+      if (
+        request.method === 'POST' &&
+        parts.length === 6 &&
+        parts[5] === 'discussions'
+      ) {
+        if (
+          !request.headers['content-type']
+            ?.toLowerCase()
+            .startsWith('application/json')
+        ) {
+          send(response, 400, {
+            error: 'Content-Type must be application/json.',
+          });
+          return;
+        }
+        const body = await readJson(request);
+        if (
+          typeof body !== 'object' ||
+          body === null ||
+          !('messageId' in body) ||
+          typeof body.messageId !== 'string' ||
+          !identifier.test(body.messageId) ||
+          !('revisionId' in body) ||
+          typeof body.revisionId !== 'string' ||
+          !identifier.test(body.revisionId) ||
+          !('startByte' in body) ||
+          typeof body.startByte !== 'number' ||
+          !Number.isSafeInteger(body.startByte) ||
+          !('endByte' in body) ||
+          typeof body.endByte !== 'number' ||
+          !Number.isSafeInteger(body.endByte) ||
+          body.startByte < 0 ||
+          body.endByte <= body.startByte
+        ) {
+          send(response, 400, { error: 'Invalid discussion anchor.' });
+          return;
+        }
+        const saved = messageRevision(
+          conversation,
+          body.messageId,
+          body.revisionId,
+        );
+        if (!saved) {
+          send(response, 404, { error: 'Message revision not found.' });
+          return;
+        }
+        const start = byteOffsetToStringIndex(
+          saved.revision.text,
+          body.startByte,
+        );
+        const end = byteOffsetToStringIndex(saved.revision.text, body.endByte);
+        if (start === undefined || end === undefined || end <= start) {
+          send(response, 400, {
+            error: 'Discussion offsets must select UTF-8 character boundaries.',
+          });
+          return;
+        }
+        const quote = saved.revision.text.slice(start, end);
+        if (
+          Buffer.byteLength(quote, 'utf8') !== body.endByte - body.startByte ||
+          !quote.trim()
+        ) {
+          send(response, 400, {
+            error:
+              'The discussion range must select non-whitespace source text.',
+          });
+          return;
+        }
+        try {
+          const result = await this.options.chats.createOrGetDiscussion(
+            project.id,
+            {
+              conversationId: conversation.id,
+              messageId: body.messageId,
+              revisionId: body.revisionId,
+              start,
+              end,
+              quote,
+            },
+          );
+          const updatedConversations = await this.options.chats.list(
+            project.id,
+          );
+          send(
+            response,
+            result.created ? 201 : 200,
+            snapshot(result.conversation, updatedConversations),
+          );
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            error.message.includes('not found in this project')
+          ) {
+            send(response, 404, { error: 'Conversation not found.' });
+          } else if (
+            error instanceof Error &&
+            /selection|passage|revision/i.test(error.message)
+          ) {
+            send(response, 400, { error: 'Invalid discussion anchor.' });
           } else {
             throw error;
           }

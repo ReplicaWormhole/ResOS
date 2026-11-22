@@ -276,6 +276,35 @@ export class ChatService {
     return discussion;
   }
 
+  async createOrGetDiscussion(
+    projectId: string,
+    passage: Passage,
+  ): Promise<{ conversation: Conversation; created: boolean }> {
+    if (!validAddress(passage)) throw new Error('Invalid passage address.');
+    const result = await this.notebook.change((chats) => {
+      const parent = findChat(chats, projectId, passage.conversationId);
+      const resolved = resolvePassage(parent, passage);
+      const existing = chats.find((chat) => {
+        const source = chat.source;
+        return (
+          chat.projectId === projectId &&
+          source?.conversationId === resolved.source.conversationId &&
+          source.messageId === resolved.source.messageId &&
+          source.revisionId === resolved.source.revisionId &&
+          source.start === resolved.source.start &&
+          source.end === resolved.source.end &&
+          source.quote === resolved.source.quote
+        );
+      });
+      if (existing) return { conversation: existing, created: false };
+      const conversation = discuss(parent, resolved.source);
+      chats.push(conversation);
+      return { conversation, created: true };
+    });
+    if (result.created) this.changed(projectId);
+    return result;
+  }
+
   isRunning(projectId: string): boolean {
     return this.active.has(projectId);
   }

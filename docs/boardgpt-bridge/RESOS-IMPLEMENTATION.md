@@ -14,8 +14,13 @@ returned by the HTTP API. The bridge is disabled when `RESOS_BRIDGE_PORT` is
 unset.
 
 The routes and JSON bodies follow `RESOS-BRIDGE.md` and
-`BoardGPT/BridgeFixture.json`. Bridge runs use the normal notebook and job
-storage and force Codex Ask mode. The default app-data notebook persists request
+`BoardGPT/BridgeFixture.json`. The optional `GET /v1/capabilities` response
+advertises `discussions`. Discussion anchors expose UTF-8 byte offsets while
+ResOS stores its existing string offsets; the adapter translates between them.
+Revision lookup serves saved immutable message revisions, and discussion
+creation reuses the notebook's serialized mutation for create-or-return-existing
+behavior. Bridge runs use the normal notebook and job storage and force Codex
+Ask mode. The default app-data notebook persists request and discussion
 deduplication across restart.
 
 Local verification uses `RESOS_RUNTIME=demo`, a temporary notebook and project,
