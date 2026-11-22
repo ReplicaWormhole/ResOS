@@ -185,7 +185,7 @@ npm run release:linux
 ```
 
 The command checks the source, builds the Debian package, and writes a
-SHA-256 checksum in `release/`. See the [release guide](docs/RELEASE.md)
+SHA-256 checksum beside it in `release/<commit>/`. See the [release guide](docs/RELEASE.md)
 for installation, verification, troubleshooting, and backup and restore.
 
 ## Project documentation

@@ -40,6 +40,14 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
+      - name: Set commit-specific artifact directory
+        id: artifact
+        run: |
+          directory=release
+          if test -f scripts/package-linux.mjs; then
+            directory="release/$(git rev-parse --short=7 HEAD)"
+          fi
+          echo "directory=$directory" >> "$GITHUB_OUTPUT"
       - name: Match package version
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
@@ -53,16 +61,17 @@ jobs:
       - name: Verify checksum, install, and test
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_DIRECTORY: ${{ steps.artifact.outputs.directory }}
         run: |
           package="resos_$RELEASE_VERSION"_amd64.deb
-          (cd release && sha256sum -c "$package.sha256")
-          sudo apt-get install -y "./release/$package"
+          (cd "$RELEASE_DIRECTORY" && sha256sum -c "$package.sha256")
+          sudo apt-get install -y "./$RELEASE_DIRECTORY/$package"
           desktop-file-validate /usr/share/applications/resos.desktop
           RESOS_EXECUTABLE=/opt/ResOS/resos xvfb-run -a npm run test:desktop
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: resos-${{ steps.release.outputs.version }}-linux-x64
           path: |
-            release/resos_${{ steps.release.outputs.version }}_amd64.deb
-            release/resos_${{ steps.release.outputs.version }}_amd64.deb.sha256
+            ${{ steps.artifact.outputs.directory }}/resos_${{ steps.release.outputs.version }}_amd64.deb
+            ${{ steps.artifact.outputs.directory }}/resos_${{ steps.release.outputs.version }}_amd64.deb.sha256
           if-no-files-found: error

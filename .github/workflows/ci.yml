@@ -26,14 +26,29 @@ jobs:
           sudo apt-get install -y binutils desktop-file-utils fakeroot xvfb xauth xz-utils
       - run: npm ci
       - run: npm run check
-      - run: npm run package:linux
-      - name: Verify the packaged executable
+      - name: Set commit-specific artifact directory
+        id: artifact
         run: |
-          sudo apt-get install -y ./release/resos_*_amd64.deb
+          directory=release
+          if test -f scripts/package-linux.mjs; then
+            directory="release/$(git rev-parse --short=7 HEAD)"
+          fi
+          echo "directory=$directory" >> "$GITHUB_OUTPUT"
+      - run: npm run package:linux
+      - run: node scripts/release-checksum.mjs "$(git rev-parse --short=7 HEAD)"
+      - name: Verify the packaged executable
+        env:
+          RELEASE_DIRECTORY: ${{ steps.artifact.outputs.directory }}
+        run: |
+          package="$(printf '%s\n' "$RELEASE_DIRECTORY"/resos_*_amd64.deb)"
+          (cd "$RELEASE_DIRECTORY" && sha256sum -c "${package##*/}.sha256")
+          sudo apt-get install -y "./$package"
           desktop-file-validate /usr/share/applications/resos.desktop
           RESOS_EXECUTABLE=/opt/ResOS/resos xvfb-run -a npm run test:desktop
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: resos-linux-x64
-          path: release/*.deb
+          path: |
+            ${{ steps.artifact.outputs.directory }}/*.deb
+            ${{ steps.artifact.outputs.directory }}/*.sha256
           if-no-files-found: error

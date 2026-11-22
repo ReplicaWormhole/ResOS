@@ -6,11 +6,16 @@ desktop user.
 
 ## Verify and install
 
-Verify and install from the directory containing the package and its checksum.
+From the repository root, verify and install the package and its checksum.
 
 ```sh
-sha256sum -c resos_2.0.8_amd64.deb.sha256
-sudo apt install ./resos_2.0.8_amd64.deb
+release_dir=release
+if test -f scripts/package-linux.mjs; then
+  release_dir="release/$(git rev-parse --short=7 HEAD)"
+fi
+package="resos_$(node -p 'require("./package.json").version')_amd64.deb"
+(cd "$release_dir" && sha256sum -c "$package.sha256")
+sudo apt install "./$release_dir/$package"
 ```
 
 Quit an older ResOS session before upgrading. The same install command
@@ -90,8 +95,13 @@ Use a clean checkout, Node from `.nvmrc`, and the Ubuntu packages
 ```sh
 npm ci
 npm run release:linux
-(cd release && sha256sum -c resos_2.0.4_amd64.deb.sha256)
-sudo apt install ./release/resos_2.0.4_amd64.deb
+release_dir=release
+if test -f scripts/package-linux.mjs; then
+  release_dir="release/$(git rev-parse --short=7 HEAD)"
+fi
+package="resos_$(node -p 'require("./package.json").version')_amd64.deb"
+(cd "$release_dir" && sha256sum -c "$package.sha256")
+sudo apt install "./$release_dir/$package"
 RESOS_EXECUTABLE=/opt/ResOS/resos xvfb-run -a npm run test:desktop
 ```
 
@@ -114,5 +124,8 @@ runs the desktop suite, and uploads the package and checksum as workflow
 artifacts. GitHub requires the workflow file to be present on the default
 branch before manual dispatch. `main` is the only branch and the repository's
 default; it contains the current desktop project, workflows, and narrated demo.
-Publishing a GitHub Release is a separate action.
+Current commits put artifacts under a folder named for the short commit ID.
+The workflow keeps the root-level artifact path for older tags whose packaging
+script predates commit-specific output. Publishing a GitHub Release is a
+separate action.
 [GitHub manual dispatch documentation](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)

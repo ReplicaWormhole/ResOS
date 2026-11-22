@@ -18,11 +18,11 @@ Provide an HTTPS origin that the iPad can reach and whose certificate it trusts.
 
 Treat identifiers as opaque ASCII strings containing letters, digits, underscores, and hyphens. Return bodies as UTF-8 JSON. The shapes below are the public bridge shapes.
 
-| Request | Success |
-| --- | --- |
-| GET /v1/projects | 200 with an array of objects containing `id` and `name` |
-| GET /v1/projects/{projectId}/conversations | 200 with an array of objects containing `id` and `title` |
-| GET /v1/projects/{projectId}/conversations/{conversationId} | 200 with a conversation snapshot |
+| Request                                                           | Success                                                       |
+| ----------------------------------------------------------------- | ------------------------------------------------------------- |
+| GET /v1/projects                                                  | 200 with an array of objects containing `id` and `name`       |
+| GET /v1/projects/{projectId}/conversations                        | 200 with an array of objects containing `id` and `title`      |
+| GET /v1/projects/{projectId}/conversations/{conversationId}       | 200 with a conversation snapshot                              |
 | POST /v1/projects/{projectId}/conversations/{conversationId}/runs | 202 with the accepted run, or 200 with the same run on replay |
 
 A conversation snapshot contains `id`, `title`, `messages` in reading order, and `runs`. The [bridge fixture](BoardGPT/BridgeFixture.json) shows the exact JSON. Message `source` is the original UTF-8 text, including Markdown or LaTeX delimiters. Each message includes `id`, `revisionId`, and `role`, which is either `user` or `assistant`.

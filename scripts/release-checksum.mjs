@@ -7,7 +7,10 @@ const { version } = JSON.parse(
   await readFile(new URL('../package.json', import.meta.url), 'utf8'),
 );
 const name = 'resos_' + version + '_amd64.deb';
-const release = new URL('../release/', import.meta.url);
+const commit = process.argv[2];
+if (!/^[0-9a-f]{7,40}$/.test(commit))
+  throw new Error('Pass the packaged commit ID as the first argument.');
+const release = new URL(`../release/${commit}/`, import.meta.url);
 const hash = createHash('sha256');
 for await (const chunk of createReadStream(new URL(name, release)))
   hash.update(chunk);

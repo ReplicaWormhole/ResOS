@@ -10,12 +10,12 @@ Authenticated GET /v1/capabilities returns `{"features":["discussions"]}`. An ol
 
 Add optional `source` and `discussions` fields to a conversation snapshot. A side discussion's `source` holds its parent anchor. `discussions` lists direct children as objects with `id`, `title`, and `source`. Keep all existing fields and the existing project conversation listing compatible. Keep the stored context private to ResOS.
 
-| Anchor field | Meaning |
-| --- | --- |
-| `conversationId` | The parent conversation's bridge ID |
-| `messageId` and `revisionId` | The parent message and immutable revision IDs used by the bridge |
-| `startByte` and `endByte` | Zero-based, end-exclusive UTF-8 byte offsets into that revision's original source |
-| `quote` | The exact slice of saved source, including any Markdown or math delimiters |
+| Anchor field                 | Meaning                                                                           |
+| ---------------------------- | --------------------------------------------------------------------------------- |
+| `conversationId`             | The parent conversation's bridge ID                                               |
+| `messageId` and `revisionId` | The parent message and immutable revision IDs used by the bridge                  |
+| `startByte` and `endByte`    | Zero-based, end-exclusive UTF-8 byte offsets into that revision's original source |
+| `quote`                      | The exact slice of saved source, including any Markdown or math delimiters        |
 
 Expose the immutable revision using authenticated GET /v1/projects/{projectId}/conversations/{conversationId}/messages/{messageId}/revisions/{revisionId}. Return the existing bridge message shape with that revision's source. This lets the iPad show the original passage and highlight when the current message has changed. A missing or inaccessible parent, message, or revision returns 404. Preserve existing conversation snapshot behavior.
 
