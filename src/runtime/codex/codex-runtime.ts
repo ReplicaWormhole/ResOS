@@ -423,6 +423,47 @@ export class CodexRuntime implements ChatRuntime {
         }
         if (params.turnId !== turnId) continue;
         const item = object(params.item);
+        if (method === 'thread/tokenUsage/updated') {
+          const usage = object(object(params.tokenUsage).total);
+          const { inputTokens, outputTokens, reasoningOutputTokens } = usage;
+          if (
+            safeCount(inputTokens) &&
+            safeCount(outputTokens) &&
+            safeCount(reasoningOutputTokens)
+          ) {
+            await controls.report?.({
+              usage: {
+                input: inputTokens,
+                output: outputTokens,
+                reasoning: reasoningOutputTokens,
+              },
+            });
+          }
+        }
+        if (
+          method === 'item/reasoning/summaryTextDelta' &&
+          typeof params.delta === 'string'
+        ) {
+          await controls.report?.({ summaryDelta: params.delta });
+        }
+        if (
+          method === 'item/reasoning/summaryPartAdded' &&
+          typeof params.summaryIndex === 'number' &&
+          params.summaryIndex > 0
+        ) {
+          await controls.report?.({ summaryDelta: '\n\n' });
+        }
+        if (method === 'item/started' || method === 'item/completed') {
+          const label = activityLabel(item.type);
+          if (label) {
+            await controls.report?.({
+              step:
+                method === 'item/started'
+                  ? label + ' started'
+                  : label + ' finished',
+            });
+          }
+        }
         const delta =
           method === 'item/agentMessage/delta' &&
           typeof params.delta === 'string'
@@ -448,5 +489,29 @@ export class CodexRuntime implements ChatRuntime {
       await notifications.return?.();
       this.disconnect(client);
     }
+  }
+}
+
+function safeCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function activityLabel(type: unknown): string | undefined {
+  switch (type) {
+    case 'commandExecution':
+      return 'Command';
+    case 'fileChange':
+      return 'File change';
+    case 'mcpToolCall':
+    case 'dynamicToolCall':
+      return 'Tool';
+    case 'webSearch':
+      return 'Web search';
+    case 'plan':
+      return 'Plan';
+    case 'contextCompaction':
+      return 'Context compaction';
+    default:
+      return undefined;
   }
 }

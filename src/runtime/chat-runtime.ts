@@ -4,6 +4,7 @@ import type {
   EffectiveRunSettings,
   HarnessModel,
   RunSettings,
+  RunUsage,
   FileExcerpt,
   FileSource,
   NotebookMatch,
@@ -26,6 +27,9 @@ export interface RuntimeControls {
   readonly signal: AbortSignal;
   readonly initialInput?: string;
   readonly settings?: RunSettings;
+  report?(
+    event: { step: string } | { summaryDelta: string } | { usage: RunUsage },
+  ): Promise<void>;
   lookupNotebook?(query: string): Promise<NotebookMatch[]>;
   identify?(
     threadId: string,

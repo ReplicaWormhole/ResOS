@@ -160,6 +160,15 @@ function isHistory(value: Record<string, unknown>): boolean {
   );
 }
 
+function validUsage(usage: Record<string, unknown>): boolean {
+  return ['input', 'output', 'reasoning'].every((key) => {
+    const count = usage[key];
+    return (
+      typeof count === 'number' && Number.isSafeInteger(count) && count >= 0
+    );
+  });
+}
+
 function isJob(value: unknown): value is ChatJob {
   return (
     isRecord(value) &&
@@ -167,6 +176,16 @@ function isJob(value: unknown): value is ChatJob {
     typeof value.cwd === 'string' &&
     typeof value.answer === 'string' &&
     (value.error === undefined || typeof value.error === 'string') &&
+    (value.activity === undefined ||
+      (isRecord(value.activity) &&
+        (value.activity.steps === undefined ||
+          (Array.isArray(value.activity.steps) &&
+            value.activity.steps.every((step) => typeof step === 'string'))) &&
+        (value.activity.summary === undefined ||
+          typeof value.activity.summary === 'string') &&
+        (value.activity.usage === undefined ||
+          (isRecord(value.activity.usage) &&
+            validUsage(value.activity.usage))))) &&
     ['startedAt', 'finishedAt', 'threadId', 'turnId', 'submittedAt'].every(
       (field) => value[field] === undefined || typeof value[field] === 'string',
     ) &&

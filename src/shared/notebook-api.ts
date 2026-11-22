@@ -92,11 +92,24 @@ export interface ApprovalRequest {
   detail: string;
 }
 
+export interface RunUsage {
+  input: number;
+  output: number;
+  reasoning: number;
+}
+
+export interface RunActivity {
+  steps?: string[];
+  summary?: string;
+  usage?: RunUsage;
+}
+
 export interface ChatJob extends MessageHistory {
   id: string;
   cwd: string;
   status: 'queued' | 'running' | 'complete' | 'interrupted' | 'failed';
   answer: string;
+  activity?: RunActivity;
   context?: ContextEntry[];
   input?: PreparedInput;
   settings?: RunSettings;

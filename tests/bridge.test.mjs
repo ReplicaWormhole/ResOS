@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { TextDecoder } from 'node:util';
 import { setTimeout } from 'node:timers/promises';
 import { BridgeServer } from '../dist/bridge/bridge-server.js';
 import { ChatService } from '../dist/jobs/chat-service.js';
@@ -328,7 +329,7 @@ test('Bridge discussions preserve UTF-8 anchors, revisions, nesting, and demo As
   let { bridge, request } = await startBridge();
   const projectPath = `/v1/projects/${project.id}`;
   assert.deepEqual(await (await request('/v1/capabilities')).json(), {
-    features: ['discussions', 'images'],
+    features: ['discussions', 'images', 'runEvents', 'runContext', 'chatTree'],
   });
 
   const example = 'Let α satisfy \\[x = 2\\].';
@@ -620,4 +621,133 @@ test('Bridge discussions preserve UTF-8 anchors, revisions, nesting, and demo As
     ({ source }) => source?.messageId === concurrentTurn.id,
   );
   assert.equal(afterRestart.length, 1);
+});
+
+test('run stream resumes from saved text and exposes the scoped input and activity', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'resos-run-events-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = { id: 'project', root, name: 'Disposable project' };
+  const finish = Promise.withResolvers();
+  const service = new ChatService(
+    new NotebookStore(join(root, 'notebook.json')),
+    {
+      async *stream(_request, controls) {
+        await controls.report({ step: 'Tool started' });
+        yield 'Partial';
+        await finish.promise;
+        await controls.report({
+          usage: { input: 19, output: 8, reasoning: 3 },
+        });
+        yield ' reply.';
+      },
+    },
+    () => {},
+  );
+  const parent = await service.create(project.id);
+  const other = await service.create(project.id);
+  const bridge = new BridgeServer({
+    token: { value: 'fixture', projectIds: async () => new Set([project.id]) },
+    projects: async () => [project],
+    chats: service,
+    runtime: 'demo',
+  });
+  const { port } = await bridge.listen();
+  t.after(async () => {
+    finish.resolve();
+    service.close();
+    await bridge.close();
+  });
+  function request(path, body) {
+    return fetch('http://127.0.0.1:' + port + path, {
+      method: body ? 'POST' : 'GET',
+      headers: {
+        authorization: 'Bearer fixture',
+        'content-type': 'application/json',
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  }
+  async function* events(response) {
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /^text\/event-stream/);
+    const decoder = new TextDecoder();
+    let buffer = '';
+    for await (const chunk of response.body) {
+      buffer += decoder.decode(chunk, { stream: true });
+      let end;
+      while ((end = buffer.indexOf('\n\n')) >= 0) {
+        const line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        if (line.startsWith('data: ')) yield JSON.parse(line.slice(6));
+      }
+    }
+  }
+
+  const base = '/v1/projects/project/conversations';
+  const path = base + '/' + parent.id;
+  const accepted = await request(path + '/runs', {
+    requestId: 'stream-test',
+    source: 'Show the calculation.',
+  });
+  assert.equal(accepted.status, 202);
+  const { id } = await accepted.json();
+  const run = path + '/runs/' + id;
+  assert.equal(
+    (await request(base + '/' + other.id + '/runs/' + id + '/events')).status,
+    404,
+  );
+  assert.equal(
+    (await request(base + '/' + other.id + '/runs/' + id + '/context')).status,
+    404,
+  );
+
+  let first = '';
+  let questionId;
+  for await (const event of events(await request(run + '/events'))) {
+    first = event.reset ? event.text : first + event.text;
+    if (first === 'Partial') {
+      assert.equal(event.run.status, 'running');
+      assert.deepEqual(event.run.activity.steps, ['Tool started']);
+      questionId = event.questionId;
+      break;
+    }
+  }
+  assert.equal(first, 'Partial');
+
+  const reconnected = events(await request(run + '/events'));
+  const initial = (await reconnected.next()).value;
+  assert.equal(initial.reset, true);
+  assert.equal(initial.text, 'Partial');
+  assert.equal(initial.questionId, questionId);
+  finish.resolve();
+
+  let answer = initial.text;
+  let final;
+  for await (const event of reconnected) {
+    answer = event.reset ? event.text : answer + event.text;
+    final = event.run;
+  }
+  assert.equal(answer, 'Partial reply.');
+  assert.equal(final.status, 'complete');
+  assert.deepEqual(final.activity.usage, {
+    input: 19,
+    output: 8,
+    reasoning: 3,
+  });
+
+  const saved = await (await request(run + '/context')).json();
+  assert.equal(saved.input, 'Show the calculation.');
+  assert.equal(saved.omittedCount, 0);
+  assert.equal(saved.hasImage, false);
+  const childResponse = await request(path + '/discussions', {
+    messageId: questionId,
+    revisionId: questionId,
+    startByte: 0,
+    endByte: 4,
+  });
+  assert.equal(childResponse.status, 201);
+  const child = await childResponse.json();
+  const chats = await (await request(base)).json();
+  assert.equal(chats.find((chat) => chat.id === parent.id).parentId, undefined);
+  assert.equal(chats.find((chat) => chat.id === child.id).parentId, parent.id);
 });

@@ -119,6 +119,7 @@ function previewId(
 export class ChatService {
   private readonly active = new Map<string, ActiveJob>();
   private closing = false;
+  private readonly listeners = new Set<(projectId: string) => void>();
 
   constructor(
     private readonly notebook: NotebookStore,
@@ -126,6 +127,16 @@ export class ChatService {
     private readonly changed: (projectId: string) => void,
     private readonly runtimeMode: 'demo' | 'codex' = 'demo',
   ) {}
+
+  subscribe(listener: (projectId: string) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private notifyChanged(projectId: string): void {
+    for (const listener of this.listeners) listener(projectId);
+    this.changed(projectId);
+  }
 
   list(projectId: string): Promise<Conversation[]> {
     return this.notebook.list(projectId);
@@ -189,7 +200,7 @@ export class ChatService {
         console.error('Could not clean up deleted chat images:', error);
       });
     }
-    this.changed(projectId);
+    this.notifyChanged(projectId);
     return deleted;
   }
 
@@ -230,7 +241,7 @@ export class ChatService {
       chats.push(created);
       return created;
     });
-    this.changed(projectId);
+    this.notifyChanged(projectId);
     return chat;
   }
 
@@ -249,7 +260,7 @@ export class ChatService {
     await this.notebook.change((_chats, notes) => {
       notes.push({ id: randomUUID(), excerpt: copyFileExcerpt(excerpt), text });
     });
-    this.changed(projectId);
+    this.notifyChanged(projectId);
   }
 
   async reviseMessage(
@@ -261,7 +272,7 @@ export class ChatService {
     await this.notebook.change((chats) =>
       revise(findChat(chats, projectId, address.conversationId), address, text),
     );
-    this.changed(projectId);
+    this.notifyChanged(projectId);
   }
 
   async addMessageNote(
@@ -279,7 +290,7 @@ export class ChatService {
         passage,
       ),
     );
-    this.changed(projectId);
+    this.notifyChanged(projectId);
   }
 
   async createDiscussion(
@@ -295,7 +306,7 @@ export class ChatService {
       chats.push(branch);
       return branch;
     });
-    this.changed(projectId);
+    this.notifyChanged(projectId);
     return discussion;
   }
 
@@ -324,7 +335,7 @@ export class ChatService {
       chats.push(conversation);
       return { conversation, created: true };
     });
-    if (result.created) this.changed(projectId);
+    if (result.created) this.notifyChanged(projectId);
     return result;
   }
 
@@ -606,7 +617,7 @@ export class ChatService {
       if (active?.id !== jobId) return false;
       active.controller.abort();
       this.clearApprovals(active);
-      this.changed(projectId);
+      this.notifyChanged(projectId);
       return true;
     };
     if (stopActive()) return;
@@ -622,7 +633,7 @@ export class ChatService {
       return false;
     });
     if (promoted) stopActive();
-    else this.changed(projectId);
+    else this.notifyChanged(projectId);
   }
 
   listApprovals(projectId: string): ApprovalRequest[] {
@@ -640,7 +651,7 @@ export class ChatService {
       );
     active.approvals.delete(id);
     approval.resolve(accept);
-    this.changed(projectId);
+    this.notifyChanged(projectId);
   }
 
   close(): void {
@@ -657,7 +668,7 @@ export class ChatService {
   }
 
   private start(projectId: string): void {
-    this.changed(projectId);
+    this.notifyChanged(projectId);
     if (this.active.has(projectId) || this.closing) return;
     const active: ActiveJob = {
       controller: new AbortController(),
@@ -699,7 +710,7 @@ export class ChatService {
       }
     } finally {
       this.active.delete(projectId);
-      this.changed(projectId);
+      this.notifyChanged(projectId);
       if (
         drained &&
         !this.closing &&
@@ -740,12 +751,12 @@ export class ChatService {
         if (!entry) throw new Error('Saved chat response is missing.');
         apply(entry);
       });
-      this.changed(projectId);
+      this.notifyChanged(projectId);
     };
     const { signal } = active.controller;
     let lookupCount = 0;
     try {
-      this.changed(projectId);
+      this.notifyChanged(projectId);
       for await (const chunk of this.runtime.stream(request, {
         signal,
         initialInput: job.input?.initialText,
@@ -778,6 +789,21 @@ export class ChatService {
               },
             }
           : {}),
+        report: (event) =>
+          update((entry) => {
+            const activity = (entry.activity ??= {});
+            if ('step' in event) {
+              const steps = (activity.steps ??= []);
+              steps.push(event.step);
+              if (steps.length > 30) steps.shift();
+            } else if ('summaryDelta' in event) {
+              activity.summary = (
+                (activity.summary ?? '') + event.summaryDelta
+              ).slice(0, 8_000);
+            } else {
+              activity.usage = event.usage;
+            }
+          }),
         identify: (threadId, turnId, effective) =>
           update((entry) => {
             entry.threadId = threadId;
@@ -793,7 +819,7 @@ export class ChatService {
             if (!pending) return;
             active.approvals.delete(id);
             pending.resolve(false);
-            this.changed(projectId);
+            this.notifyChanged(projectId);
           };
           return new Promise<boolean>((resolve) => {
             active.approvals.set(id, {
@@ -801,7 +827,7 @@ export class ChatService {
               resolve,
             });
             expires?.addEventListener('abort', cancel, { once: true });
-            this.changed(projectId);
+            this.notifyChanged(projectId);
           }).finally(() => expires?.removeEventListener('abort', cancel));
         },
       })) {
@@ -826,7 +852,7 @@ export class ChatService {
       });
     } finally {
       this.clearApprovals(active);
-      this.changed(projectId);
+      this.notifyChanged(projectId);
     }
   }
 }

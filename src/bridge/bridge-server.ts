@@ -50,6 +50,19 @@ interface BridgeRun {
   requestId: string;
   status: ChatJob['status'];
   error?: string;
+  activity?: ChatJob['activity'];
+}
+
+function wireRun(job: ChatJob): BridgeRun {
+  return {
+    id: job.id,
+    requestId: job.requestId ?? job.id,
+    status: job.status,
+    ...(job.activity ? { activity: job.activity } : {}),
+    ...(job.status === 'failed'
+      ? { error: 'The run failed. See ResOS for details.' }
+      : {}),
+  };
 }
 
 interface BridgeAnchor {
@@ -156,14 +169,7 @@ function snapshot(
           source: answer?.text ?? job.answer,
         });
       }
-      runs.push({
-        id: job.id,
-        requestId: job.requestId ?? job.id,
-        status: job.status,
-        ...(job.status === 'failed'
-          ? { error: 'The run failed. See ResOS for details.' }
-          : {}),
-      });
+      runs.push(wireRun(job));
     }
   }
   const discussions = conversations
@@ -234,6 +240,7 @@ function pathSegments(pathname: string): string[] | undefined {
 
 export class BridgeServer {
   private server?: Server;
+  private readonly streams = new Set<ServerResponse>();
 
   constructor(private readonly options: BridgeOptions) {}
 
@@ -260,9 +267,106 @@ export class BridgeServer {
     const server = this.server;
     this.server = undefined;
     if (!server) return;
+    for (const response of this.streams) response.end();
     await new Promise<void>((resolve, reject) =>
       server.close((error) => (error ? reject(error) : resolve())),
     );
+  }
+
+  private streamRun(
+    response: ServerResponse,
+    projectId: string,
+    chatId: string,
+    runId: string,
+  ): void {
+    response.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store, no-transform',
+      'X-Accel-Buffering': 'no',
+    });
+    response.flushHeaders();
+    this.streams.add(response);
+
+    let previous: string | undefined;
+    let previousRun: string | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let dirty = false;
+    let busy = false;
+    let closed = false;
+
+    const publish = async () => {
+      timer = undefined;
+      busy = true;
+      dirty = false;
+      try {
+        if (!(await this.options.token.projectIds()).has(projectId)) {
+          response.end();
+          return;
+        }
+        const chats = await this.options.chats.list(projectId);
+        if (closed || response.writableEnded) return;
+        const turn = chats
+          .find(({ id }) => id === chatId)
+          ?.turns.find(({ jobs }) => jobs.some(({ id }) => id === runId));
+        const job = turn?.jobs.find(({ id }) => id === runId);
+        if (!turn || !job) {
+          response.end();
+          return;
+        }
+        const run = wireRun(job);
+        const runKey = JSON.stringify(run);
+        if (previous !== job.answer || previousRun !== runKey) {
+          const reset =
+            previous === undefined || !job.answer.startsWith(previous);
+          const text = reset ? job.answer : job.answer.slice(previous?.length);
+          response.write(
+            'data: ' +
+              JSON.stringify({ run, questionId: turn.id, reset, text }) +
+              '\n\n',
+          );
+          previous = job.answer;
+          previousRun = runKey;
+        }
+        if (job.status !== 'queued' && job.status !== 'running') response.end();
+      } catch {
+        response.destroy();
+      } finally {
+        busy = false;
+        if (dirty) schedule();
+      }
+    };
+
+    const schedule = () => {
+      dirty = true;
+      if (
+        !closed &&
+        !busy &&
+        !timer &&
+        !response.writableNeedDrain &&
+        !response.writableEnded
+      ) {
+        timer = setTimeout(() => void publish(), 80);
+      }
+    };
+
+    const unsubscribe = this.options.chats.subscribe((changedProject) => {
+      if (changedProject === projectId) schedule();
+    });
+    const heartbeat = setInterval(() => {
+      if (!response.writableNeedDrain && !response.writableEnded) {
+        response.write(': heartbeat\n\n');
+      }
+      schedule();
+    }, 10_000);
+    response.on('drain', schedule);
+    response.once('close', () => {
+      closed = true;
+      clearTimeout(timer);
+      clearInterval(heartbeat);
+      unsubscribe();
+      this.streams.delete(response);
+    });
+    schedule();
   }
 
   private async handle(
@@ -288,7 +392,15 @@ export class BridgeServer {
         parts[0] === 'v1' &&
         parts[1] === 'capabilities'
       ) {
-        send(response, 200, { features: ['discussions', 'images'] });
+        send(response, 200, {
+          features: [
+            'discussions',
+            'images',
+            'runEvents',
+            'runContext',
+            'chatTree',
+          ],
+        });
         return;
       }
       const projectIds = await this.options.token.projectIds();
@@ -326,7 +438,11 @@ export class BridgeServer {
         send(
           response,
           200,
-          conversations.map(({ id, title }) => ({ id, title })),
+          conversations.map(({ id, title, source }) => ({
+            id,
+            title,
+            ...(source ? { parentId: source.conversationId } : {}),
+          })),
         );
         return;
       }
@@ -342,6 +458,44 @@ export class BridgeServer {
       }
       if (request.method === 'GET' && parts.length === 5) {
         send(response, 200, snapshot(conversation, conversations));
+        return;
+      }
+      if (
+        request.method === 'GET' &&
+        parts.length === 8 &&
+        parts[5] === 'runs' &&
+        (parts[7] === 'events' || parts[7] === 'context')
+      ) {
+        const turn = conversation.turns.find(({ jobs }) =>
+          jobs.some(({ id }) => id === parts[6]),
+        );
+        const job = turn?.jobs.find(({ id }) => id === parts[6]);
+        if (!turn || !job) {
+          send(response, 404, { error: 'Run not found.' });
+          return;
+        }
+        if (parts[7] === 'events') {
+          this.streamRun(response, project.id, conversation.id, job.id);
+        } else if (!job.input) {
+          send(response, 404, { error: 'This run has no saved input record.' });
+        } else {
+          send(response, 200, {
+            entries: (job.context ?? []).map(
+              ({ question, answer, passage }) => ({
+                question,
+                ...(answer !== undefined ? { answer } : {}),
+                ...(passage ? { quote: passage.quote } : {}),
+              }),
+            ),
+            // The saved prompt is authoritative even when the message was edited later.
+            input: job.input.initialText,
+            usedBytes: job.input.usedBytes,
+            limitBytes: job.input.limitBytes,
+            omittedCount: job.input.omitted.length,
+            hasImage: !!turn.imageId,
+            model: job.effectiveSettings?.model,
+          });
+        }
         return;
       }
       if (
@@ -443,14 +597,7 @@ export class BridgeServer {
             .flatMap((turn) => turn.jobs)
             .find((attempt) => attempt.requestId === body.requestId);
           if (!job) throw new Error('Could not read the accepted run.');
-          const run: BridgeRun = {
-            id: job.id,
-            requestId: body.requestId,
-            status: job.status,
-            ...(job.status === 'failed'
-              ? { error: 'The run failed. See ResOS for details.' }
-              : {}),
-          };
+          const run = wireRun(job);
           send(response, created ? 202 : 200, run);
         } catch (error) {
           if (
