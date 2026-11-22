@@ -403,7 +403,7 @@ test(
 );
 
 test(
-  'chat menu deletes individual chats and discussions while preserving other chats and files',
+  'chat rows reveal nested discussions and the menu deletes chats safely',
   { timeout: 45_000 },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), 'resos-chat-delete-'));
@@ -467,9 +467,11 @@ test(
         await transcript.locator('[data-status=complete]').waitFor();
         return (
           await window.evaluate((id) => window.resos.listChats(id), alphaId)
-        ).find(({ title }) => title === question);
+        ).find(({ turns }) => turns[0]?.question === question);
       };
-      const doomed = await sendNew('Delete this chat');
+      const doomed = await sendNew(
+        'Delete this chat with a long title that would otherwise wrap across several sidebar lines',
+      );
       const childId = await window.evaluate(
         async ({ projectId, chatId }) => {
           const chat = (await window.resos.listChats(projectId)).find(
@@ -503,13 +505,13 @@ test(
         },
         { projectId: alphaId, childId },
       );
-      await window.evaluate(
+      const grandchildId = await window.evaluate(
         async ({ projectId, childId }) => {
           const child = (await window.resos.listChats(projectId)).find(
             ({ id }) => id === childId,
           );
           const turn = child.turns[0];
-          await window.resos.createDiscussion(projectId, {
+          const grandchild = await window.resos.createDiscussion(projectId, {
             conversationId: child.id,
             messageId: turn.id,
             revisionId: turn.id,
@@ -517,11 +519,57 @@ test(
             end: 5,
             quote: 'Child',
           });
+          return grandchild.id;
         },
         { projectId: alphaId, childId },
       );
       const keeper = await sendNew('Keep this chat');
       await input.fill('Keep this unsent draft');
+      const title = chatButton(doomed.id).locator('span');
+      assert.equal(
+        await chatButton(doomed.id).getAttribute('title'),
+        doomed.title,
+      );
+      assert.deepEqual(
+        await title.evaluate((element) => {
+          const style = window.getComputedStyle(element);
+          return [
+            style.whiteSpace,
+            style.textOverflow,
+            element.scrollWidth > element.clientWidth,
+          ];
+        }),
+        ['nowrap', 'ellipsis', true],
+      );
+      const tree = list.getByRole('list', { name: 'Discussion tree' });
+      assert.equal(await tree.count(), 0);
+      await chatButton(doomed.id).click({ delay: 650 });
+      await tree.waitFor();
+      assert.equal(
+        await chatButton(keeper.id).getAttribute('aria-current'),
+        'true',
+      );
+      assert.equal(await input.inputValue(), 'Keep this unsent draft');
+      const nested = tree.locator(
+        ':scope > li > ul > li > [data-chat-id="' + grandchildId + '"]',
+      );
+      await nested.click();
+      await window.getByRole('region', { name: 'Parent chat' }).waitFor();
+      assert.equal(await nested.getAttribute('aria-current'), 'true');
+      await chatButton(keeper.id).click();
+      assert.equal(await input.inputValue(), 'Keep this unsent draft');
+      await chatButton(doomed.id).click({ delay: 650 });
+      await tree.waitFor({ state: 'hidden' });
+      await chatButton(doomed.id).press('Shift+F10');
+      await menu
+        .getByRole('menuitem', { name: 'Show discussion tree' })
+        .click();
+      await tree.waitFor();
+      await chatButton(doomed.id).press('Shift+F10');
+      await menu
+        .getByRole('menuitem', { name: 'Hide discussion tree' })
+        .click();
+      await tree.waitFor({ state: 'hidden' });
       await chatButton(doomed.id).click({ button: 'right' });
       assert.equal(
         await chatButton(keeper.id).getAttribute('aria-current'),

@@ -79,9 +79,14 @@ attempt and streams the reply. The prompt and saved context go to the model
 service configured in your Codex installation. Requests to escalate command,
 file, or permission scope appear in the originating project for your decision.
 
-Right-click a chat under **Chats**, or focus it and press **Shift+F10**, then
-choose **Delete chat**. Confirmation permanently deletes that chat and all its
-linked discussions. Stop or wait for their queued or running responses first.
+Chat names fit on one line. Hover over a name to read the full title. Press and
+hold a chat under **Chats** to reveal or hide its discussion tree. Select a
+discussion in the tree to open it. You can also right-click a chat or focus it
+and press **Shift+F10** to show or hide the tree from the chat menu.
+
+Choose **Delete chat** from the chat menu to permanently delete a chat and
+all its linked discussions after confirmation. Stop or wait for their queued
+or running responses first.
 Other chats, project files, and file annotations stay intact. Quotes already
 saved in other chats remain as historical excerpts; unsent quote attachments
 from deleted chats are removed from drafts.

@@ -27,9 +27,12 @@ import { ContextMenu } from './context-menu.js';
 
 const noExcerpts: FileExcerpt[] = [];
 const noPassages: Passage[] = [];
+const discussionHoldMs = 500;
+const discussionHoldSlop = 8;
 
 export class ChatPane {
-  private readonly chatList = document.querySelector('#chat-list')!;
+  private readonly chatList =
+    document.querySelector<HTMLUListElement>('#chat-list')!;
   private readonly transcript =
     document.querySelector<HTMLElement>('#chat-transcript')!;
   private readonly input =
@@ -81,6 +84,8 @@ export class ChatPane {
     }
   >();
   private readonly expanded = new Set<string>();
+  private discussionRoot?: string;
+  private discussionTreeSignature = '';
   private parentSignature = '';
   private fileNotes: FileNote[] = [];
   private fileNotesSignature = '';
@@ -415,6 +420,7 @@ export class ChatPane {
       this.chatMenu.close();
       this.rememberScroll();
       this.projectId = projectId;
+      this.discussionRoot = undefined;
       this.available = false;
       this.chats = [];
       this.approvals = [];
@@ -475,6 +481,8 @@ export class ChatPane {
   private forgetChats(ids: string[]): void {
     if (!ids.length) return;
     const deleted = new Set(ids);
+    if (this.discussionRoot && deleted.has(this.discussionRoot))
+      this.discussionRoot = undefined;
     this.chatMenu.close();
     for (const id of ids) {
       this.drafts.delete(id);
@@ -564,59 +572,7 @@ export class ChatPane {
 
   private render(switched: boolean): void {
     const chat = this.current;
-    const mainChats = this.chats.filter((conversation) => !conversation.source);
-    const buttons = this.chatList.querySelectorAll('button');
-    if (
-      buttons.length !== mainChats.length ||
-      mainChats.some(
-        (item, index) =>
-          buttons[index]?.dataset.chatId !== item.id ||
-          buttons[index]?.dataset.title !== item.title,
-      )
-    ) {
-      this.chatMenu.close();
-      this.chatList.replaceChildren(
-        ...mainChats.map((conversation) => {
-          const item = document.createElement('li');
-          const button = this.action(conversation.title, async () => {
-            this.reveal();
-            this.fileSides.delete(conversation.id);
-            this.navigate(conversation.id);
-          });
-          button.dataset.chatId = conversation.id;
-          button.dataset.title = conversation.title;
-          this.chatMenu.attach(
-            button,
-            () => [
-              {
-                label: 'Delete chat',
-                run: () => this.deleteChat(conversation),
-              },
-            ],
-            'Right-click or press Shift+F10 for chat options.',
-          );
-          if (conversation.fileSource) {
-            const badge = document.createElement('small');
-            badge.className = 'file-badge';
-            badge.textContent = 'File';
-            button.setAttribute(
-              'aria-label',
-              conversation.title + ' · File chat',
-            );
-            button.append(badge);
-          }
-          button.title = conversation.title;
-          item.append(button);
-          return item;
-        }),
-      );
-    }
-    const mainId = chat && this.mainChat(chat).id;
-    for (const button of this.chatList.querySelectorAll('button')) {
-      if (button.dataset.chatId === mainId)
-        button.setAttribute('aria-current', 'true');
-      else button.removeAttribute('aria-current');
-    }
+    this.renderChatList(chat);
 
     const previousScroll = this.transcript.scrollTop;
     const atEnd =
@@ -648,6 +604,210 @@ export class ChatPane {
     const draft = (chat && this.drafts.get(chat.id)) || '';
     if (this.input.value !== draft) this.input.value = draft;
     this.renderComposer();
+  }
+
+  private renderChatList(chat?: Conversation): void {
+    const mainChats = this.chats.filter((conversation) => !conversation.source);
+    const buttons = this.chatList.querySelectorAll<HTMLButtonElement>(
+      ':scope > li > button',
+    );
+    if (
+      buttons.length !== mainChats.length ||
+      mainChats.some(
+        (item, index) =>
+          buttons[index]?.dataset.chatId !== item.id ||
+          buttons[index]?.dataset.title !== item.title,
+      )
+    ) {
+      this.chatMenu.close();
+      this.discussionTreeSignature = '';
+      this.chatList.replaceChildren(
+        ...mainChats.map((conversation) => {
+          const item = document.createElement('li');
+          const button = this.chatRow(conversation);
+          button.dataset.title = conversation.title;
+          const toggle = () => {
+            this.discussionRoot =
+              this.discussionRoot === conversation.id
+                ? undefined
+                : conversation.id;
+            this.renderChatList(this.current);
+          };
+          this.attachDiscussionHold(button, toggle);
+          this.chatMenu.attach(
+            button,
+            () => [
+              {
+                label:
+                  this.discussionRoot === conversation.id
+                    ? 'Hide discussion tree'
+                    : 'Show discussion tree',
+                run: async () => toggle(),
+              },
+              {
+                label: 'Delete chat',
+                run: () => this.deleteChat(conversation),
+              },
+            ],
+            'Hold to show discussions. Right-click or press Shift+F10 for chat options.',
+          );
+          item.append(button);
+          return item;
+        }),
+      );
+    }
+    this.renderDiscussionTree();
+    const mainId = chat && this.mainChat(chat).id;
+    for (const button of this.chatList.querySelectorAll('button')) {
+      if (
+        button.dataset.chatId === mainId ||
+        button.dataset.chatId === chat?.id
+      )
+        button.setAttribute('aria-current', 'true');
+      else button.removeAttribute('aria-current');
+    }
+  }
+
+  private chatRow(chat: Conversation): HTMLButtonElement {
+    const button = this.action(chat.title, async () => {
+      this.reveal();
+      this.fileSides.delete(chat.id);
+      this.navigate(chat.id);
+    });
+    button.className = 'chat-row';
+    button.dataset.chatId = chat.id;
+    button.title = chat.title;
+    const title = document.createElement('span');
+    title.textContent = chat.title;
+    button.replaceChildren(title);
+    if (chat.fileSource) {
+      const badge = document.createElement('small');
+      badge.className = 'file-badge';
+      badge.textContent = 'File';
+      button.setAttribute('aria-label', chat.title + ' · File chat');
+      button.append(badge);
+    }
+    return button;
+  }
+
+  private attachDiscussionHold(
+    button: HTMLButtonElement,
+    toggle: () => void,
+  ): void {
+    let press: { id: number; x: number; y: number; timer: number } | undefined;
+    let held = false;
+    const cancel = (event: PointerEvent) => {
+      if (!press || press.id !== event.pointerId) return;
+      window.clearTimeout(press.timer);
+      press = undefined;
+    };
+    button.addEventListener('pointerdown', (event) => {
+      if (!event.isPrimary || event.button !== 0) return;
+      held = false;
+      press = {
+        id: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        timer: window.setTimeout(() => {
+          press = undefined;
+          if (!button.isConnected || !button.getClientRects().length) return;
+          held = true;
+          toggle();
+        }, discussionHoldMs),
+      };
+    });
+    button.addEventListener('pointermove', (event) => {
+      if (
+        press &&
+        Math.hypot(event.clientX - press.x, event.clientY - press.y) >
+          discussionHoldSlop
+      )
+        cancel(event);
+    });
+    button.addEventListener('pointerup', cancel);
+    button.addEventListener('pointercancel', cancel);
+    button.addEventListener('pointerleave', cancel);
+    button.addEventListener('contextmenu', (event) => {
+      if ((event as PointerEvent).pointerType === 'touch') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    });
+    button.addEventListener(
+      'click',
+      (event) => {
+        if (!held || event.detail === 0) return;
+        held = false;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      },
+      true,
+    );
+  }
+
+  private renderDiscussionTree(): void {
+    const root = this.discussionRoot;
+    const anchor = [
+      ...this.chatList.querySelectorAll<HTMLButtonElement>(
+        ':scope > li > button',
+      ),
+    ].find((button) => button.dataset.chatId === root);
+    const children = new Map<string, Conversation[]>();
+    if (anchor) {
+      for (const chat of this.chats) {
+        if (!chat.source) continue;
+        const parent = chat.source.conversationId;
+        const siblings = children.get(parent) ?? [];
+        siblings.push(chat);
+        children.set(parent, siblings);
+      }
+    }
+    const renderBranch = (chats: Conversation[]): HTMLUListElement => {
+      const list = document.createElement('ul');
+      for (const chat of chats) {
+        const item = document.createElement('li');
+        item.append(this.chatRow(chat));
+        const replies = children.get(chat.id);
+        if (replies) item.append(renderBranch(replies));
+        list.append(item);
+      }
+      return list;
+    };
+    const signature = JSON.stringify([
+      root,
+      [...children].map(([id, chats]) => [
+        id,
+        chats.map(({ id, title }) => [id, title]),
+      ]),
+    ]);
+    if (this.discussionTreeSignature === signature) return;
+    this.discussionTreeSignature = signature;
+    const previous = this.chatList.querySelector('.discussion-tree');
+    const focused = previous?.contains(document.activeElement)
+      ? (document.activeElement as HTMLButtonElement).dataset.chatId
+      : undefined;
+    previous?.remove();
+    if (!root || !anchor) return;
+    const panel = document.createElement('div');
+    panel.className = 'discussion-tree';
+    const replies = children.get(root);
+    if (replies) {
+      const list = renderBranch(replies);
+      list.setAttribute('aria-label', 'Discussion tree');
+      panel.append(list);
+    } else {
+      const empty = document.createElement('p');
+      empty.textContent = 'No linked discussions';
+      empty.setAttribute('role', 'status');
+      panel.append(empty);
+    }
+    anchor.after(panel);
+    if (focused) {
+      const row = [...panel.querySelectorAll('button')].find(
+        (button) => button.dataset.chatId === focused,
+      );
+      (row ?? anchor).focus();
+    }
   }
 
   private action(label: string, run: () => Promise<void>): HTMLButtonElement {
