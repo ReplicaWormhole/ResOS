@@ -1,0 +1,25 @@
+{
+  "id": "least-squares",
+  "title": "Least squares",
+  "messages": [
+    {
+      "id": "question-1",
+      "revisionId": "question-1-v1",
+      "role": "user",
+      "source": "How do we derive the normal equations?"
+    },
+    {
+      "id": "answer-1",
+      "revisionId": "answer-1-v1",
+      "role": "assistant",
+      "source": "Start by defining the residual r = Ax − b. Then differentiate the squared residual.\n\n\\[d(r^Tr) = (dr)^Tr + r^Tdr\\]"
+    }
+  ],
+  "runs": [
+    {
+      "id": "run-1",
+      "requestId": "fixture-request-1",
+      "status": "complete"
+    }
+  ]
+}

@@ -383,13 +383,13 @@ export class ChatService {
     excerpts: unknown = [],
     passages: unknown = [],
     rawOptions: unknown = { lookupEnabled: false },
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (typeof requestId !== 'string' || !requestId || requestId.length > 128)
       throw new Error('Invalid request ID.');
     const options = this.contextOptions(rawOptions);
     const draft = checkDraft(project.id, question, excerpts, passages);
     const savedExcerpts = draft.excerpts;
-    await this.notebook.change((chats) => {
+    const created = await this.notebook.change((chats) => {
       const chat = findChat(chats, project.id, conversationId);
       const savedPassages = resolveQuotes(chats, project.id, draft.passages);
       const existing = chat.turns.find(
@@ -410,7 +410,7 @@ export class ChatService {
           throw new Error(
             'This request ID was already used for different input.',
           );
-        return;
+        return false;
       }
       const prepared = prepareContext(
         {
@@ -453,8 +453,10 @@ export class ChatService {
           },
         ],
       });
+      return true;
     });
     this.start(project.id);
+    return created;
   }
 
   async retry(

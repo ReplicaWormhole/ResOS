@@ -9,8 +9,10 @@ import {
 } from 'electron';
 import type { IpcMainInvokeEvent } from 'electron';
 import { randomBytes } from 'node:crypto';
+import { chmod, readFile as readStoredFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { BridgeServer } from '../bridge/bridge-server.js';
 import { ChatService } from '../jobs/chat-service.js';
 import { NotebookStore } from '../notebook/notebook-store.js';
 import { isAvailable, ProjectRegistry } from '../projects/project-registry.js';
@@ -341,6 +343,39 @@ async function openWindow(): Promise<void> {
     },
     runtimeMode,
   );
+  const bridgePort = process.env.RESOS_BRIDGE_PORT;
+  if (bridgePort !== undefined) {
+    const port = Number(bridgePort);
+    if (!Number.isInteger(port) || port < 1 || port > 65_535)
+      throw new Error('RESOS_BRIDGE_PORT must be a TCP port from 1 to 65535.');
+    const tokenPath = join(app.getPath('userData'), 'bridge-token');
+    let token: string;
+    try {
+      token = (await readStoredFile(tokenPath, 'utf8')).trim();
+      if (!/^[a-f0-9]{64}$/.test(token)) throw new Error('rotate token');
+    } catch {
+      token = randomBytes(32).toString('hex');
+      await writeFile(tokenPath, `${token}\n`, { mode: 0o600 });
+    }
+    await chmod(tokenPath, 0o600);
+    const bridge = new BridgeServer({
+      token: {
+        value: token,
+        projectIds: async () =>
+          new Set((await registry.list()).map((project) => project.id)),
+      },
+      projects: () => registry.list(),
+      chats,
+      runtime: runtimeMode,
+    });
+    const host = process.env.RESOS_BRIDGE_HOST ?? '127.0.0.1';
+    await bridge.listen(port, host);
+    app.once('before-quit', () => void bridge.close());
+    console.info(`ResOS Bridge v1 listening on ${host}:${port}.`);
+    console.info(
+      `Bearer token saved in ${tokenPath}; remove it and restart to rotate.`,
+    );
+  }
   app.once('before-quit', () => {
     chats.close();
     codex.close();
