@@ -567,6 +567,13 @@ article[data-role='user'] > .chat-rich > :last-child {
   white-space: pre-wrap;
 }
 
+.chat-attachment-image {
+  display: block;
+  max-width: 100%;
+  max-height: 36rem;
+  object-fit: contain;
+}
+
 .chat-rich p {
   white-space: pre-wrap;
 }

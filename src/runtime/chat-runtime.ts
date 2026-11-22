@@ -19,6 +19,7 @@ export interface ChatRequest {
   readonly excerpts?: readonly FileExcerpt[];
   readonly passages?: readonly Passage[];
   readonly fileSource?: FileSource;
+  readonly imagePath?: string;
 }
 
 export interface RuntimeControls {

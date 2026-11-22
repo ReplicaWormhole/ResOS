@@ -13,6 +13,8 @@ import type {
 } from '../shared/notebook-api.js';
 const identifier = /^[A-Za-z0-9_-]{1,128}$/;
 const maxBodyBytes = 64 * 1024;
+const maxImageBytes = 2 * 1024 * 1024;
+const maxImageBase64 = 4 * Math.ceil(maxImageBytes / 3);
 
 class BridgeHttpError extends Error {
   constructor(
@@ -40,6 +42,7 @@ interface BridgeMessage {
   revisionId: string;
   role: 'user' | 'assistant';
   source: string;
+  imageId?: string;
 }
 
 interface BridgeRun {
@@ -141,6 +144,7 @@ function snapshot(
       revisionId: question?.id ?? turn.id,
       role: 'user',
       source: question?.text ?? turn.question,
+      ...(turn.imageId ? { imageId: turn.imageId } : {}),
     });
     for (const job of turn.jobs) {
       if (job.answer || job.status === 'complete') {
@@ -181,13 +185,16 @@ function snapshot(
   };
 }
 
-async function readJson(request: IncomingMessage): Promise<unknown> {
+async function readJson(
+  request: IncomingMessage,
+  limit = maxBodyBytes,
+): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request) {
     const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += data.length;
-    if (size > maxBodyBytes)
+    if (size > limit)
       throw new BridgeHttpError(400, 'Request body is too large.');
     chunks.push(data);
   }
@@ -199,6 +206,24 @@ async function readJson(request: IncomingMessage): Promise<unknown> {
   } catch {
     throw new BridgeHttpError(400, 'Request body must be valid JSON.');
   }
+}
+
+function readImageUpload(value: unknown): Buffer {
+  if (typeof value !== 'string' || value.length > maxImageBase64)
+    throw new BridgeHttpError(400, 'Attach a JPEG of at most 2 MB.');
+  const bytes = Buffer.from(value, 'base64');
+  if (
+    bytes.length < 5 ||
+    bytes.length > maxImageBytes ||
+    bytes.toString('base64') !== value ||
+    bytes[0] !== 0xff ||
+    bytes[1] !== 0xd8 ||
+    bytes[2] !== 0xff ||
+    bytes.at(-2) !== 0xff ||
+    bytes.at(-1) !== 0xd9
+  )
+    throw new BridgeHttpError(400, 'Attach a JPEG of at most 2 MB.');
+  return bytes;
 }
 
 function pathSegments(pathname: string): string[] | undefined {
@@ -263,7 +288,7 @@ export class BridgeServer {
         parts[0] === 'v1' &&
         parts[1] === 'capabilities'
       ) {
-        send(response, 200, { features: ['discussions'] });
+        send(response, 200, { features: ['discussions', 'images'] });
         return;
       }
       const projectIds = await this.options.token.projectIds();
@@ -321,6 +346,30 @@ export class BridgeServer {
       }
       if (
         request.method === 'GET' &&
+        parts.length === 8 &&
+        parts[5] === 'messages' &&
+        parts[7] === 'image'
+      ) {
+        const image = await this.options.chats.readImage(
+          project.id,
+          conversation.id,
+          parts[6]!,
+        );
+        if (!image) {
+          send(response, 404, { error: 'Image not found.' });
+          return;
+        }
+        response.writeHead(200, {
+          'Content-Type': 'image/jpeg',
+          'Content-Length': image.length,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        response.end(image);
+        return;
+      }
+      if (
+        request.method === 'GET' &&
         parts.length === 9 &&
         parts[5] === 'messages' &&
         parts[7] === 'revisions'
@@ -353,7 +402,7 @@ export class BridgeServer {
           });
           return;
         }
-        const body = await readJson(request);
+        const body = await readJson(request, maxBodyBytes + maxImageBase64);
         if (
           typeof body !== 'object' ||
           body === null ||
@@ -371,6 +420,8 @@ export class BridgeServer {
           });
           return;
         }
+        const image =
+          'imageJPEG' in body ? readImageUpload(body.imageJPEG) : undefined;
         try {
           const created = await this.options.chats.send(
             project,
@@ -383,6 +434,7 @@ export class BridgeServer {
               lookupEnabled: false,
               settings: { harness: this.options.runtime, mode: 'ask' },
             },
+            image,
           );
           const saved = (await this.options.chats.list(project.id)).find(
             ({ id }) => id === conversation.id,

@@ -1,4 +1,7 @@
 import { Buffer } from 'node:buffer';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import {
   validFileExcerpt,
   validFileExcerpts,
@@ -200,6 +203,9 @@ function isTurn(value: unknown): value is ChatTurn {
     isRecord(value) &&
     typeof value.id === 'string' &&
     typeof value.question === 'string' &&
+    (value.imageId === undefined ||
+      (typeof value.imageId === 'string' &&
+        /^[0-9a-f]{64}$/.test(value.imageId))) &&
     (value.excerpts === undefined || validFileExcerpts(value.excerpts)) &&
     (value.passages === undefined || arePassages(value.passages)) &&
     isHistory(value) &&
@@ -233,6 +239,47 @@ export class NotebookStore {
   private data?: NotebookData;
 
   constructor(private readonly filePath: string) {}
+
+  imagePath(id: string): string {
+    if (!/^[0-9a-f]{64}$/.test(id)) throw new Error('Invalid image ID.');
+    return join(dirname(this.filePath), 'chat-images', id + '.jpg');
+  }
+
+  async readImage(id: string): Promise<Buffer | undefined> {
+    try {
+      return await readFile(this.imagePath(id));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+
+  async saveImage(id: string, bytes: Buffer): Promise<void> {
+    const destination = this.imagePath(id);
+    await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
+    const temporary = destination + '.' + randomUUID() + '.tmp';
+    try {
+      await writeFile(temporary, bytes, { mode: 0o600, flag: 'wx' });
+      await rename(temporary, destination);
+    } finally {
+      await rm(temporary, { force: true });
+    }
+  }
+
+  pruneImages(ids: string[]): Promise<void> {
+    const prune = this.pendingWrite.then(async () => {
+      const { conversations } = await this.load();
+      const retained = new Set(
+        conversations.flatMap(({ turns }) =>
+          turns.map(({ imageId }) => imageId),
+        ),
+      );
+      for (const id of new Set(ids)) {
+        if (!retained.has(id)) await rm(this.imagePath(id), { force: true });
+      }
+    });
+    this.pendingWrite = prune.catch(() => {});
+    return prune;
+  }
 
   private async load(): Promise<NotebookData> {
     if (this.data) return this.data;
@@ -276,11 +323,14 @@ export class NotebookStore {
   }
 
   change<T>(
-    update: (conversations: Conversation[], fileNotes: FileNote[]) => T,
+    update: (
+      conversations: Conversation[],
+      fileNotes: FileNote[],
+    ) => T | Promise<T>,
   ): Promise<T> {
     const write = this.pendingWrite.then(async () => {
       const next = structuredClone(await this.load());
-      const result = update(next.conversations, next.fileNotes);
+      const result = await update(next.conversations, next.fileNotes);
       await replaceJson(this.filePath, next);
       this.data = next;
       return structuredClone(result);

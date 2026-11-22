@@ -120,6 +120,7 @@ export interface ChatTurn extends MessageHistory {
   jobs: ChatJob[];
   excerpts?: FileExcerpt[];
   passages?: Passage[];
+  imageId?: string;
 }
 
 export interface Conversation {
@@ -133,6 +134,11 @@ export interface Conversation {
 
 export interface ChatApi {
   listChats(projectId: string): Promise<Conversation[]>;
+  readChatImage(
+    projectId: string,
+    chatId: string,
+    messageId: string,
+  ): Promise<string>;
   deleteChat(projectId: string, chatId: string): Promise<string[]>;
   createChat(projectId: string): Promise<Conversation>;
   createFileChat(projectId: string, source: FileSource): Promise<Conversation>;

@@ -1,7 +1,7 @@
 /* global Buffer, fetch */
 
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -19,6 +19,103 @@ async function waitFor(check) {
   }
   assert.fail('Timed out waiting for the demo response.');
 }
+
+test('Bridge stores a screenshot, scopes reads, and gives the runtime the saved bytes', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'resos-image-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'notebook.json');
+  const project = { id: 'project', root, name: 'Disposable project' };
+  const jpeg = Buffer.from('ffd8ffe000ffd9', 'hex');
+  let seen;
+  const service = new ChatService(
+    new NotebookStore(file),
+    {
+      async *stream(request) {
+        seen = await readFile(request.imagePath);
+        yield 'Image seen.';
+      },
+    },
+    () => {},
+    'demo',
+  );
+  const parent = await service.create(project.id);
+  const other = await service.create(project.id);
+  const bridge = new BridgeServer({
+    token: { value: 'fixture', projectIds: async () => new Set([project.id]) },
+    projects: async () => [project],
+    chats: service,
+    runtime: 'demo',
+  });
+  const { port } = await bridge.listen(0);
+  t.after(() => bridge.close());
+  const base = '/v1/projects/project/conversations/';
+  const path = base + parent.id;
+  const request = (address, body) =>
+    fetch('http://127.0.0.1:' + port + address, {
+      headers: {
+        authorization: 'Bearer fixture',
+        'content-type': 'application/json',
+      },
+      ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+    });
+  const input = {
+    requestId: 'image-test',
+    source: 'What is shown?',
+    imageJPEG: jpeg.toString('base64'),
+  };
+  assert.equal(
+    (await request(path + '/runs', { ...input, imageJPEG: 'not-an-image' }))
+      .status,
+    400,
+  );
+  assert.equal((await request(path + '/runs', input)).status, 202);
+  assert.equal((await request(path + '/runs', input)).status, 200);
+  assert.equal(
+    (await request(path + '/runs', { ...input, imageJPEG: undefined })).status,
+    409,
+  );
+  const completed = await waitFor(async () => {
+    const saved = await (await request(path)).json();
+    return saved.runs[0]?.status === 'complete' && saved;
+  });
+  assert.deepEqual(seen, jpeg);
+  const message = completed.messages[0];
+  assert.match(message.imageId, /^[a-f0-9]{64}$/);
+  const response = await request(path + '/messages/' + message.id + '/image');
+  assert.equal(response.headers.get('content-type'), 'image/jpeg');
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), jpeg);
+  assert.equal(
+    (await request(base + other.id + '/messages/' + message.id + '/image'))
+      .status,
+    404,
+  );
+  const reloaded = new ChatService(
+    new NotebookStore(file),
+    demoRuntime,
+    () => {},
+  );
+  assert.deepEqual(
+    await reloaded.readImage(project.id, parent.id, message.id),
+    jpeg,
+  );
+
+  assert.equal((await request(base + other.id + '/runs', input)).status, 202);
+  const copy = await waitFor(async () => {
+    const snapshot = await (await request(base + other.id)).json();
+    return snapshot.runs[0]?.status === 'complete' && snapshot;
+  });
+  assert.equal(copy.messages[0].imageId, message.imageId);
+  await service.deleteChat(project.id, parent.id);
+  assert.deepEqual(
+    await service.readImage(project.id, other.id, copy.messages[0].id),
+    jpeg,
+  );
+  await service.deleteChat(project.id, other.id);
+  assert.equal(
+    await new NotebookStore(file).readImage(message.imageId),
+    undefined,
+  );
+});
 
 test('Bridge v1 serves four endpoints and deduplicates across restart with demo runtime', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'resos-bridge-'));
@@ -231,7 +328,7 @@ test('Bridge discussions preserve UTF-8 anchors, revisions, nesting, and demo As
   let { bridge, request } = await startBridge();
   const projectPath = `/v1/projects/${project.id}`;
   assert.deepEqual(await (await request('/v1/capabilities')).json(), {
-    features: ['discussions'],
+    features: ['discussions', 'images'],
   });
 
   const example = 'Let α satisfy \\[x = 2\\].';

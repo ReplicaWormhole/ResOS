@@ -204,6 +204,14 @@ function registerDesktopHandlers(
   ipcMain.handle('chats:revise', async (event, id, address, text) =>
     chats.reviseMessage((await projectFor(event, id)).id, address, text),
   );
+  ipcMain.handle('chats:read-image', async (event, id, chatId, messageId) => {
+    const project = await projectFor(event, id);
+    if (typeof chatId !== 'string' || typeof messageId !== 'string')
+      throw new Error('Invalid message address.');
+    const bytes = await chats.readImage(project.id, chatId, messageId);
+    if (!bytes) throw new Error('Image not found.');
+    return 'data:image/jpeg;base64,' + bytes.toString('base64');
+  });
   ipcMain.handle('chats:note', async (event, id, address, text, passage) =>
     chats.addMessageNote(
       (await projectFor(event, id)).id,

@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import type { Buffer } from 'node:buffer';
 import {
   copyFileExcerpt,
   validFileExcerpt,
@@ -130,8 +131,20 @@ export class ChatService {
     return this.notebook.list(projectId);
   }
 
+  async readImage(
+    projectId: string,
+    chatId: string,
+    messageId: string,
+  ): Promise<Buffer | undefined> {
+    const chat = (await this.notebook.list(projectId)).find(
+      ({ id }) => id === chatId,
+    );
+    const imageId = chat?.turns.find(({ id }) => id === messageId)?.imageId;
+    if (imageId) return this.notebook.readImage(imageId);
+  }
+
   async deleteChat(projectId: string, chatId: string): Promise<string[]> {
-    const deleted = await this.notebook.change((chats) => {
+    const { deleted, images } = await this.notebook.change((chats) => {
       findChat(chats, projectId, chatId);
       const ids = new Set([chatId]);
       let added: boolean;
@@ -164,8 +177,18 @@ export class ChatService {
         if (chats[index]!.projectId === projectId && ids.has(chats[index]!.id))
           chats.splice(index, 1);
       }
-      return [...ids];
+      return {
+        deleted: [...ids],
+        images: removed.flatMap(({ turns }) =>
+          turns.flatMap(({ imageId }) => (imageId ? [imageId] : [])),
+        ),
+      };
     });
+    if (images.length) {
+      await this.notebook.pruneImages(images).catch((error: unknown) => {
+        console.error('Could not clean up deleted chat images:', error);
+      });
+    }
     this.changed(projectId);
     return deleted;
   }
@@ -412,13 +435,17 @@ export class ChatService {
     excerpts: unknown = [],
     passages: unknown = [],
     rawOptions: unknown = { lookupEnabled: false },
+    image?: Buffer,
   ): Promise<boolean> {
     if (typeof requestId !== 'string' || !requestId || requestId.length > 128)
       throw new Error('Invalid request ID.');
     const options = this.contextOptions(rawOptions);
     const draft = checkDraft(project.id, question, excerpts, passages);
     const savedExcerpts = draft.excerpts;
-    const created = await this.notebook.change((chats) => {
+    const imageId = image
+      ? createHash('sha256').update(image).digest('hex')
+      : undefined;
+    const created = await this.notebook.change(async (chats) => {
       const chat = findChat(chats, project.id, conversationId);
       const savedPassages = resolveQuotes(chats, project.id, draft.passages);
       const existing = chat.turns.find(
@@ -427,6 +454,7 @@ export class ChatService {
       if (existing) {
         if (
           existing.question !== question ||
+          existing.imageId !== imageId ||
           !isDeepStrictEqual(existing.excerpts ?? [], savedExcerpts) ||
           !isDeepStrictEqual(existing.passages ?? [], savedPassages) ||
           (existing.jobs[0]?.input?.lookupEnabled ?? false) !==
@@ -462,9 +490,11 @@ export class ChatService {
         );
       if (!chat.turns.length && !chat.source)
         chat.title = question.trim().split(/\s+/).join(' ').slice(0, 60);
+      if (image && imageId) await this.notebook.saveImage(imageId, image);
       chat.turns.push({
         id: randomUUID(),
         question,
+        ...(imageId ? { imageId } : {}),
         ...(savedExcerpts.length ? { excerpts: savedExcerpts } : {}),
         ...(savedPassages.length ? { passages: savedPassages } : {}),
         jobs: [
@@ -697,6 +727,9 @@ export class ChatService {
       context: job.context ?? [],
       ...(turn.excerpts?.length ? { excerpts: turn.excerpts } : {}),
       ...(turn.passages?.length ? { passages: turn.passages } : {}),
+      ...(turn.imageId
+        ? { imagePath: this.notebook.imagePath(turn.imageId) }
+        : {}),
       ...(chat.fileSource ? { fileSource: chat.fileSource } : {}),
     };
     const update = async (apply: (entry: ChatJob) => void) => {

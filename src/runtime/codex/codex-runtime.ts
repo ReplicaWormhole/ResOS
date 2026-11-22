@@ -394,6 +394,9 @@ export class CodexRuntime implements ChatRuntime {
               formatInitialInput(request, !!controls.lookupNotebook),
             text_elements: [],
           },
+          ...(request.imagePath
+            ? [{ type: 'localImage', path: request.imagePath }]
+            : []),
         ],
       });
       const startedTurnId = object(turn.turn).id;

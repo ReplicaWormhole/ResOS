@@ -43,8 +43,9 @@ questions and selected context to the model service configured in the CLI.
 Quit ResOS before copying. The app keeps project IDs and locations in
 `projects.json` and conversation data in `notebook.json` under
 `${XDG_CONFIG_HOME:-$HOME/.config}/ResOS`. The notebook includes messages,
-revisions, file and message notes, discussions, excerpts, and recorded runs. Keep the backup
-private because these files can contain sensitive text. Project files,
+revisions, file and message notes, discussions, excerpts, and recorded runs. The
+`chat-images/` directory contains screenshots linked from the notebook. Keep
+the backup private because these files can contain sensitive text and images. Project files,
 Codex credentials, and in-session drafts are separate.
 
 ```sh
@@ -56,6 +57,9 @@ for file in projects.json notebook.json; do
     install -m 600 "$data_dir/$file" "$backup_dir/$file"
   fi
 done
+if test -d "$data_dir/chat-images"; then
+  cp -a "$data_dir/chat-images" "$backup_dir/"
+fi
 printf 'Backup saved in %s\n' "$backup_dir"
 ```
 
@@ -72,6 +76,9 @@ for file in projects.json notebook.json; do
     install -m 600 "$backup_dir/$file" "$restore_config/ResOS/$file"
   fi
 done
+if test -d "$backup_dir/chat-images"; then
+  cp -a "$backup_dir/chat-images" "$restore_config/ResOS/"
+fi
 XDG_CONFIG_HOME="$restore_config" /opt/ResOS/resos
 ```
 

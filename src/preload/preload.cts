@@ -9,6 +9,8 @@ const api: DesktopApi = {
   projectAvailable: (id) => ipcRenderer.invoke('projects:available', id),
   locateProject: (id) => ipcRenderer.invoke('projects:locate', id),
   listChats: (id) => ipcRenderer.invoke('chats:list', id),
+  readChatImage: (id, chatId, messageId) =>
+    ipcRenderer.invoke('chats:read-image', id, chatId, messageId),
   deleteChat: (id, chatId) => ipcRenderer.invoke('chats:delete', id, chatId),
   createChat: (id) => ipcRenderer.invoke('chats:create', id),
   createFileChat: (id, source) =>

@@ -729,9 +729,27 @@ export class ChatPane {
           turn.notes,
           turn.excerpts,
           turn.passages,
+          turn.imageId,
           this.linkedDiscussions(chat!.id, turn.id).map(({ source }) => source),
         ],
-        () => this.renderMessage(chat!, turn, 'You'),
+        () => {
+          const message = this.renderMessage(chat!, turn, 'You');
+          if (turn.imageId) {
+            const open = this.action('View image attachment', async () => {
+              const image = document.createElement('img');
+              image.className = 'chat-attachment-image';
+              image.alt = 'Attached screenshot';
+              image.src = await this.api.readChatImage(
+                chat!.projectId,
+                chat!.id,
+                turn.id,
+              );
+              open.replaceWith(image);
+            });
+            message.append(open);
+          }
+          return message;
+        },
       );
       for (const job of turn.jobs) {
         row(
@@ -838,6 +856,7 @@ export class ChatPane {
         startedAt: job.startedAt,
         finishedAt: job.finishedAt,
         question: turn.question,
+        imageId: turn.imageId,
         excerpts: turn.excerpts ?? [],
         passages: turn.passages,
         fileSource: chat.fileSource,
