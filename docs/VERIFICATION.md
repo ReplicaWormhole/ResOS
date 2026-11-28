@@ -486,6 +486,9 @@ every jump validates the range again before selecting it.
 
 ## JOB-03 through JOB-05 and BRIDGE-02
 
+- The clean source check passed with 42 tests. The full Electron smoke
+  suite passed all 12 tests under Xvfb, including the narrow settings
+  menu, integration inventory, and the new live-controls workflow.
 - Codex CLI 0.172.0 generated the local App Server schema. ResOS uses
   project-scoped `skills/list`, skill input items, `turn/steer` with its
   expected turn ID, plan and diff notifications, command item events,

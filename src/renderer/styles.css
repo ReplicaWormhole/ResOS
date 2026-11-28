@@ -854,7 +854,7 @@ article[data-role='user'] > .message-actions > summary {
   margin-inline-start: auto;
 }
 
-#run-settings[hidden] + #chat-send {
+.composer-actions:has(#run-settings[hidden]) #chat-send {
   margin-inline-start: auto;
 }
 
@@ -915,6 +915,12 @@ article[data-role='user'] > .message-actions > summary {
   font: inherit;
 }
 
+.run-settings-options > .run-settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .run-settings-options button {
   justify-self: start;
 }
@@ -928,7 +934,7 @@ article[data-role='user'] > .message-actions > summary {
 .run-activity {
   margin: 0 0.75rem;
   padding: 0.45rem 0.65rem;
-  border: 1px solid var(--line, #81818155);
+  border: 1px solid var(--border);
   border-radius: 0.5rem;
   font-size: 0.85rem;
 }
@@ -948,8 +954,7 @@ article[data-role='user'] > .message-actions > summary {
   margin-top: 0.5rem;
 }
 
-.activity-details pre,
-#chat-approvals .message-body {
+.activity-details pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
