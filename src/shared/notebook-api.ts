@@ -49,6 +49,7 @@ export type RunMode = 'ask' | 'agent';
 export interface RunSettings {
   harness: Harness;
   mode: RunMode;
+  projectWriteOnly?: true;
   model?: string;
   effort?: string;
 }

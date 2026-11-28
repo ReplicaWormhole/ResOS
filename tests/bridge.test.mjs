@@ -1,7 +1,15 @@
 /* global Buffer, fetch */
 
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  truncate,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -10,6 +18,7 @@ import { setTimeout } from 'node:timers/promises';
 import { BridgeServer } from '../dist/bridge/bridge-server.js';
 import { ChatService } from '../dist/jobs/chat-service.js';
 import { NotebookStore } from '../dist/notebook/notebook-store.js';
+import { ProjectRegistry } from '../dist/projects/project-registry.js';
 import { demoRuntime } from '../dist/runtime/demo-runtime.js';
 
 async function waitFor(check) {
@@ -289,6 +298,287 @@ test('Bridge v1 rejects invalid credentials, inaccessible resources, and malform
   assert.equal(badInput.status, 400);
 });
 
+test('Bridge scopes model catalogs and preserves selected settings through retry', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'resos-models-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = { id: 'models', root, name: 'Model fixture' };
+  const denied = { id: 'denied', root, name: 'Denied fixture' };
+  const model = {
+    id: 'fixture-model',
+    label: 'Fixture Model',
+    efforts: ['low', 'high'],
+    isDefault: true,
+  };
+  let catalogAvailable = true;
+  let received;
+  const chats = new ChatService(
+    new NotebookStore(join(root, 'notebook.json')),
+    {
+      async listModels(cwd) {
+        assert.equal(cwd, root);
+        if (!catalogAvailable) throw new Error('Catalog disconnected');
+        return [model];
+      },
+      async *stream(_request, controls) {
+        received = controls.settings;
+        yield 'Settings received.';
+      },
+    },
+    () => {},
+    'codex',
+  );
+  t.after(() => chats.close());
+  const chat = await chats.create(project.id);
+  const bridge = new BridgeServer({
+    token: { value: 'fixture', projectIds: async () => new Set([project.id]) },
+    projects: async () => [project, denied],
+    chats,
+    runtime: 'codex',
+  });
+  const { port } = await bridge.listen(0);
+  t.after(() => bridge.close());
+  const origin = 'http://127.0.0.1:' + port;
+  const request = (path, body) =>
+    fetch(origin + path, {
+      headers: {
+        Authorization: 'Bearer fixture',
+        'Content-Type': 'application/json',
+      },
+      ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+    });
+  const base = '/v1/projects/models';
+  const runs = base + '/conversations/' + chat.id + '/runs';
+  assert.equal((await fetch(origin + base + '/models')).status, 401);
+  assert.equal((await request('/v1/projects/denied/models')).status, 404);
+  assert.deepEqual(await (await request(base + '/models')).json(), {
+    models: [model],
+  });
+  const input = {
+    requestId: 'model-run',
+    source: 'Please explain.',
+    model: model.id,
+    effort: 'high',
+  };
+  assert.equal(
+    (await request(runs, { ...input, model: 'missing' })).status,
+    400,
+  );
+  assert.equal(
+    (await request(runs, { ...input, effort: 'unsupported' })).status,
+    400,
+  );
+  assert.equal((await request(runs, input)).status, 202);
+  await waitFor(() => received);
+  assert.deepEqual(received, {
+    harness: 'codex',
+    mode: 'ask',
+    model: model.id,
+    effort: 'high',
+  });
+  catalogAvailable = false;
+  assert.equal((await request(runs, input)).status, 200);
+  assert.equal((await request(runs, { ...input, effort: 'low' })).status, 409);
+});
+
+test('Bridge PDF reads are scoped, bounded, and confined to regular project files', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'resos-bridge-pdf-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = { id: 'pdf_project', root, name: 'PDF project' };
+  const denied = { id: 'denied', root, name: 'Denied project' };
+  const pdf = Buffer.from('%PDF-1.4\nfixture');
+  await writeFile(join(root, 'paper + draft.PDF'), pdf);
+  await writeFile(join(root, 'bad.pdf'), 'plain text');
+  await writeFile(join(root, '.hidden.pdf'), pdf);
+  await symlink('paper + draft.PDF', join(root, 'link.pdf'));
+  const oversized = join(root, 'large.pdf');
+  await writeFile(oversized, pdf);
+  await truncate(oversized, 32 * 1024 * 1024 + 1);
+  const token = 'f'.repeat(64);
+  const chats = new ChatService(
+    new NotebookStore(join(root, 'notebook.json')),
+    demoRuntime,
+    () => {},
+    'demo',
+  );
+  t.after(() => chats.close());
+  const bridge = new BridgeServer({
+    token: { value: token, projectIds: async () => new Set([project.id]) },
+    projects: async () => [project, denied],
+    chats,
+    runtime: 'demo',
+  });
+  const { port } = await bridge.listen(0);
+  t.after(() => bridge.close());
+  const url = (id, path) =>
+    `http://127.0.0.1:${port}/v1/projects/${id}/workspace-pdf?path=${encodeURIComponent(path)}`;
+  const headers = { Authorization: `Bearer ${token}` };
+  const valid = url(project.id, 'paper + draft.PDF');
+  assert.equal((await fetch(valid)).status, 401);
+  assert.equal(
+    (await fetch(url(denied.id, 'paper + draft.PDF'), { headers })).status,
+    404,
+  );
+  for (const path of [
+    'bad.pdf',
+    'large.pdf',
+    'link.pdf',
+    '.hidden.pdf',
+    '../outside.pdf',
+    'not-text.txt',
+  ]) {
+    assert.equal((await fetch(url(project.id, path), { headers })).status, 404);
+  }
+  const recovered = await fetch(valid, { headers });
+  assert.equal(recovered.status, 200);
+  assert.equal(recovered.headers.get('content-type'), 'application/pdf');
+  assert.equal(recovered.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(Buffer.from(await recovered.arrayBuffer()), pdf);
+});
+
+test('Bridge downloads and document writes enforce project scope and preserve conflicting files', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'resos-bridge-documents-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = { id: 'documents', root, name: 'Documents' };
+  const readOnly = { ...project, id: 'read_only' };
+  const hidden = { ...project, id: 'hidden' };
+  const chats = new ChatService(
+    new NotebookStore(join(root, 'notebook.json')),
+    demoRuntime,
+    () => {},
+    'demo',
+  );
+  t.after(() => chats.close());
+  const bridge = new BridgeServer({
+    token: {
+      value: 'fixture',
+      projectIds: async () => new Set([project.id, readOnly.id]),
+    },
+    projects: async () => [project, readOnly, hidden],
+    canWrite: async (candidate) => candidate.id === project.id,
+    chats,
+    runtime: 'demo',
+  });
+  const { port } = await bridge.listen(0);
+  t.after(() => bridge.close());
+  const request = (
+    id,
+    route,
+    path,
+    body,
+    type = 'application/json',
+    token = 'fixture',
+  ) =>
+    fetch(
+      `http://127.0.0.1:${port}/v1/projects/${id}/${route}?path=${encodeURIComponent(path)}`,
+      {
+        headers: { Authorization: 'Bearer ' + token, 'Content-Type': type },
+        ...(body === undefined
+          ? {}
+          : {
+              method: 'POST',
+              body: type === 'application/json' ? JSON.stringify(body) : body,
+            }),
+      },
+    );
+  await writeFile(join(root, 'notes.md'), 'starting text');
+  await writeFile(join(root, 'binary.bin'), Buffer.from([0, 255, 15]));
+  await symlink('notes.md', join(root, 'link'));
+  for (const path of ['../notes.md', '.git/config', 'link']) {
+    assert.equal(
+      (await request(project.id, 'workspace-download', path)).status,
+      404,
+    );
+  }
+  assert.equal(
+    (await request(hidden.id, 'workspace-download', 'binary.bin')).status,
+    404,
+  );
+  assert.equal(
+    (
+      await request(
+        project.id,
+        'workspace-download',
+        'binary.bin',
+        undefined,
+        undefined,
+        'invalid',
+      )
+    ).status,
+    401,
+  );
+  const downloaded = await request(
+    readOnly.id,
+    'workspace-download',
+    'binary.bin',
+  );
+  assert.equal(
+    downloaded.headers.get('content-type'),
+    'application/octet-stream',
+  );
+  assert.deepEqual(
+    Buffer.from(await downloaded.arrayBuffer()),
+    Buffer.from([0, 255, 15]),
+  );
+  const first = await (
+    await request(project.id, 'workspace-file', 'notes.md')
+  ).json();
+  assert.equal(first.text, 'starting text');
+  assert.match(first.revision, /^[a-f0-9]{64}$/);
+  const write = (id, path, revision, text) =>
+    request(id, 'workspace-file', path, { revision, text });
+  assert.equal(
+    (await write(readOnly.id, 'notes.md', first.revision, 'denied')).status,
+    403,
+  );
+  assert.equal(
+    (await write(project.id, 'link', first.revision, 'denied')).status,
+    400,
+  );
+  assert.equal(
+    (await write(project.id, 'notes.md', 'invalid', 'denied')).status,
+    400,
+  );
+  const saves = await Promise.all([
+    write(project.id, 'notes.md', first.revision, 'first draft'),
+    write(project.id, 'notes.md', first.revision, 'second draft'),
+  ]);
+  assert.deepEqual(saves.map((result) => result.status).sort(), [200, 409]);
+  const latest = await (
+    await request(project.id, 'workspace-file', 'notes.md')
+  ).json();
+  assert.match(latest.text, /^(first|second) draft$/);
+  assert.equal(
+    (await write(project.id, 'notes.md', first.revision, 'old draft')).status,
+    409,
+  );
+  assert.equal(
+    (await write(project.id, 'notes.md', latest.revision, 'recovered')).status,
+    200,
+  );
+  const pdf = Buffer.from('%PDF-1.4\nannotated');
+  const upload = (id, path, bytes) =>
+    request(id, 'workspace-pdf', path, bytes, 'application/pdf');
+  assert.equal((await upload(readOnly.id, 'annotated.pdf', pdf)).status, 403);
+  assert.equal((await upload(project.id, '../annotated.pdf', pdf)).status, 400);
+  assert.equal(
+    (await upload(project.id, 'annotated.pdf', Buffer.from('invalid'))).status,
+    400,
+  );
+  assert.equal((await upload(project.id, 'annotated.pdf', pdf)).status, 201);
+  assert.equal(
+    (await upload(project.id, 'annotated.pdf', Buffer.from('%PDF-1.7'))).status,
+    409,
+  );
+  assert.deepEqual(
+    Buffer.from(
+      await (
+        await request(project.id, 'workspace-pdf', 'annotated.pdf')
+      ).arrayBuffer(),
+    ),
+    pdf,
+  );
+});
+
 test('Bridge discussions preserve UTF-8 anchors, revisions, nesting, and demo Ask replies', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'resos-bridge-discussions-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -329,7 +619,17 @@ test('Bridge discussions preserve UTF-8 anchors, revisions, nesting, and demo As
   let { bridge, request } = await startBridge();
   const projectPath = `/v1/projects/${project.id}`;
   assert.deepEqual(await (await request('/v1/capabilities')).json(), {
-    features: ['discussions', 'images', 'runEvents', 'runContext', 'chatTree'],
+    features: [
+      'discussions',
+      'images',
+      'runEvents',
+      'runContext',
+      'chatTree',
+      'createChat',
+      'projectFiles',
+      'projectPDFs',
+      'workspaceDownload',
+    ],
   });
 
   const example = 'Let α satisfy \\[x = 2\\].';
@@ -750,4 +1050,369 @@ test('run stream resumes from saved text and exposes the scoped input and activi
   const chats = await (await request(base)).json();
   assert.equal(chats.find((chat) => chat.id === parent.id).parentId, undefined);
   assert.equal(chats.find((chat) => chat.id === child.id).parentId, parent.id);
+});
+
+test('Bridge links allowed repositories and creates retryable, project-scoped chats', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'resos-create-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const allowed = join(root, 'workspace');
+  const repo = join(allowed, 'research repo');
+  const outside = join(root, 'outside');
+  await mkdir(join(repo, '.git'), { recursive: true });
+  await mkdir(join(outside, '.git'), { recursive: true });
+  await mkdir(join(allowed, 'ordinary'));
+  await mkdir(join(repo, 'notes'));
+  await writeFile(join(repo, 'notes', 'α #.tex'), 'hello');
+  await writeFile(join(repo, '.env'), 'fixture');
+  await writeFile(join(outside, 'outside.txt'), 'outside');
+  await symlink(join(outside, 'outside.txt'), join(repo, 'shortcut'));
+  await symlink(outside, join(allowed, 'escape'), 'dir');
+
+  const registryFile = join(root, 'projects.json');
+  const notebookFile = join(root, 'notebook.json');
+  const registry = new ProjectRegistry(registryFile);
+  const hidden = await registry.add(outside);
+  const service = new ChatService(
+    new NotebookStore(notebookFile),
+    demoRuntime,
+    () => {},
+  );
+  const bridge = new BridgeServer({
+    token: {
+      value: 'fixture',
+      projectIds: async () =>
+        new Set(
+          (await registry.list())
+            .filter(({ id }) => id !== hidden.id)
+            .map(({ id }) => id),
+        ),
+    },
+    projects: () => registry.list(),
+    addProject: (path) => registry.add(path, allowed),
+    chats: service,
+    runtime: 'demo',
+  });
+  const { port } = await bridge.listen();
+  t.after(() => bridge.close());
+
+  const projects = '/v1/projects';
+  const request = (address, body, token = 'fixture') =>
+    fetch('http://127.0.0.1:' + port + address, {
+      headers: {
+        Authorization: 'Bearer ' + token,
+        'Content-Type': 'application/json',
+      },
+      ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+    });
+
+  const { features } = await (await request('/v1/capabilities')).json();
+  assert.ok(features.includes('addProject') && features.includes('createChat'));
+  assert.equal((await request(projects, { path: repo }, 'wrong')).status, 401);
+  for (const path of [
+    outside,
+    '../outside',
+    'escape',
+    'ordinary',
+    'missing',
+    3,
+  ]) {
+    assert.equal((await request(projects, { path })).status, 400);
+  }
+  const registrations = await Promise.all([
+    request(projects, { path: repo }),
+    request(projects, { path: 'research repo' }),
+  ]);
+  assert.deepEqual(
+    registrations.map(({ status }) => status),
+    [200, 200],
+  );
+  const [project, replay] = await Promise.all(
+    registrations.map((response) => response.json()),
+  );
+  assert.deepEqual(project, replay);
+  assert.deepEqual(Object.keys(project).sort(), ['id', 'name']);
+  assert.equal(
+    (await new ProjectRegistry(registryFile).list()).find(
+      ({ id }) => id === project.id,
+    ).root,
+    repo,
+  );
+
+  const workspace = projects + '/' + project.id + '/workspace';
+  assert.deepEqual(await (await request(workspace)).json(), [
+    { name: 'notes', kind: 'directory' },
+  ]);
+  const file = workspace + '-file?path=';
+  assert.deepEqual(
+    await (await request(file + encodeURIComponent('notes/α #.tex'))).json(),
+    {
+      text: 'hello',
+      revision:
+        '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824',
+    },
+  );
+  for (const path of [
+    '.env',
+    '.git/config',
+    'shortcut',
+    '../../outside/outside.txt',
+  ]) {
+    assert.equal((await request(file + encodeURIComponent(path))).status, 404);
+  }
+  assert.equal((await request(file + 'notes', undefined, 'wrong')).status, 401);
+  assert.equal(
+    (await request(projects + '/' + hidden.id + '/workspace')).status,
+    404,
+  );
+
+  const chatPath = (projectId) => projects + '/' + projectId + '/conversations';
+  const body = { id: 'd5778698-afcc-481a-b02c-f7d13cbd2d17' };
+  assert.equal((await request(chatPath(hidden.id), body)).status, 404);
+  assert.equal(
+    (await request(chatPath(project.id), body, 'wrong')).status,
+    401,
+  );
+  assert.equal(
+    (await request(chatPath(project.id), { id: 'invalid' })).status,
+    400,
+  );
+  const chats = await Promise.all([
+    request(chatPath(project.id), body),
+    request(chatPath(project.id), body),
+  ]);
+  assert.deepEqual(
+    chats.map(({ status }) => status),
+    [200, 200],
+  );
+  const saved = { id: body.id, title: 'New chat' };
+  assert.deepEqual(
+    await Promise.all(chats.map((response) => response.json())),
+    [saved, saved],
+  );
+  assert.deepEqual(await (await request(chatPath(project.id))).json(), [saved]);
+
+  const reopened = new ChatService(
+    new NotebookStore(notebookFile),
+    demoRuntime,
+    () => {},
+  );
+  assert.equal((await reopened.create(project.id, body.id)).id, body.id);
+  assert.equal((await reopened.list(project.id)).length, 1);
+  assert.deepEqual(
+    (await (await request(chatPath(project.id) + '/' + body.id)).json())
+      .messages,
+    [],
+  );
+});
+
+test('Bridge write runs require scoped opt-in and can be stopped without changing the saved permission', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'resos-bridge-write-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const projects = [
+    { id: 'allowed', root, name: 'Fixture' },
+    { id: 'denied', root, name: 'Unavailable' },
+  ];
+  const seen = [];
+  const chats = new ChatService(
+    new NotebookStore(join(root, 'notebook.json')),
+    {
+      async *stream(request, controls) {
+        seen.push(controls.settings);
+        if (controls.settings.projectWriteOnly) {
+          await writeFile(join(request.cwd, 'written.txt'), 'fixture');
+          await setTimeout(10_000, undefined, { signal: controls.signal });
+        }
+        yield 'Fixture response.';
+      },
+    },
+    () => {},
+    'codex',
+  );
+  const a = await chats.create('allowed');
+  const b = await chats.create('denied');
+  const bridge = new BridgeServer({
+    token: {
+      value: 'fixture',
+      projectIds: async () => new Set(['allowed', 'denied']),
+    },
+    projects: async () => projects,
+    canWrite: async (project) => project.id === 'allowed',
+    chats,
+    runtime: 'codex',
+  });
+  const { port } = await bridge.listen();
+  t.after(() => {
+    chats.close();
+    return bridge.close();
+  });
+  const base = 'http://127.0.0.1:' + port + '/v1/projects/';
+  const request = (path, body, token = 'fixture') =>
+    fetch(base + path, {
+      headers: {
+        Authorization: 'Bearer ' + token,
+        'Content-Type': 'application/json',
+      },
+      ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+    });
+  const payload = { requestId: 'bridge-write', source: 'Write a fixture' };
+  const chat = 'allowed/conversations/' + a.id;
+  const other = 'denied/conversations/' + b.id;
+  assert.deepEqual(await (await request('allowed/capabilities')).json(), {
+    features: [
+      'workspaceCreate',
+      'workspaceEdit',
+      'workspaceSavePDF',
+      'projectWriteRuns',
+    ],
+  });
+  assert.deepEqual(await (await request('denied/capabilities')).json(), {
+    features: [],
+  });
+  assert.equal(
+    (await request(chat + '/runs/write', payload, 'invalid')).status,
+    401,
+  );
+  assert.equal((await request(other + '/runs/write', payload)).status, 403);
+  assert.equal((await request(other + '/runs', payload)).status, 202);
+  const accepted = await request(chat + '/runs/write', payload);
+  assert.equal(accepted.status, 202);
+  const run = await accepted.json();
+  assert.equal(run.projectWrite, true);
+  assert.equal((await request(chat + '/runs/write', payload)).status, 200);
+  assert.equal((await request(chat + '/runs', payload)).status, 409);
+  await waitFor(
+    async () =>
+      (await readFile(join(root, 'written.txt'), 'utf8').catch(() => '')) ===
+      'fixture',
+  );
+  assert.ok(
+    seen.some(
+      ({ mode, projectWriteOnly }) => mode === 'agent' && projectWriteOnly,
+    ),
+  );
+  assert.ok(
+    seen.some(
+      ({ mode, projectWriteOnly }) => mode === 'ask' && !projectWriteOnly,
+    ),
+  );
+  assert.equal(
+    (await request(other + '/runs/' + run.id + '/stop', {})).status,
+    404,
+  );
+  assert.equal(
+    (await request(chat + '/runs/' + run.id + '/stop', {})).status,
+    200,
+  );
+  await waitFor(async () => {
+    const snapshot = await (await request(chat)).json();
+    return snapshot.runs[0]?.status === 'interrupted';
+  });
+  assert.equal(
+    (await request(chat + '/runs/' + run.id + '/stop', {})).status,
+    200,
+  );
+});
+
+test('Folder picker links ordinary folders and uses exclusive, scoped creation', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'resos-folder-picker-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const shared = join(root, 'shared');
+  const outside = join(root, 'outside');
+  await mkdir(shared);
+  await mkdir(outside);
+  await mkdir(join(shared, '.private'));
+  await symlink(outside, join(shared, 'escape'), 'dir');
+  const registry = new ProjectRegistry(join(root, 'projects.json'));
+  const hidden = await registry.add(outside);
+  const chats = new ChatService(
+    new NotebookStore(join(root, 'notebook.json')),
+    demoRuntime,
+    () => {},
+  );
+  let writable = true;
+  const bridge = new BridgeServer({
+    token: {
+      value: 'fixture',
+      projectIds: async () =>
+        new Set((await registry.list()).map(({ id }) => id)),
+    },
+    projects: () => registry.list(),
+    folderPicker: {
+      root: shared,
+      addFolder: (path) => registry.add(path, shared, false),
+      canCreate: async () => writable,
+    },
+    canWrite: async (project) => writable && project.id !== hidden.id,
+    chats,
+    runtime: 'demo',
+  });
+  const { port } = await bridge.listen();
+  t.after(() => bridge.close());
+  const request = (path, body, token = 'fixture') =>
+    fetch('http://127.0.0.1:' + port + '/v1/' + path, {
+      headers: {
+        Authorization: 'Bearer ' + token,
+        'Content-Type': 'application/json',
+      },
+      ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+    });
+  const folder = { path: '', name: 'Research + notes', kind: 'directory' };
+  assert.equal((await request('folders', folder, 'wrong')).status, 401);
+  assert.deepEqual(await (await request('folders')).json(), []);
+  assert.equal((await request('folders?path=escape')).status, 404);
+  assert.equal(
+    (await request('folders/project', { path: 'escape' })).status,
+    404,
+  );
+  assert.equal(
+    (await request('folders/project', { path: '../outside' })).status,
+    400,
+  );
+  assert.equal(
+    (await request('folders', { ...folder, kind: 'file' })).status,
+    400,
+  );
+  assert.equal((await request('folders', folder)).status, 201);
+  assert.equal((await request('folders', folder)).status, 409);
+  assert.deepEqual(await (await request('folders')).json(), [
+    { name: folder.name, kind: 'directory' },
+  ]);
+  const linked = { path: folder.name };
+  const project = await (await request('folders/project', linked)).json();
+  assert.equal(project.name, folder.name);
+  assert.deepEqual(
+    await (await request('folders/project', linked)).json(),
+    project,
+  );
+
+  const files = 'projects/' + project.id + '/workspace';
+  const input = { path: '', name: 'α notes.tex', kind: 'file' };
+  assert.equal(
+    (await request('projects/' + hidden.id + '/workspace', input)).status,
+    403,
+  );
+  assert.equal((await request(files, { ...input, path: '..' })).status, 400);
+  assert.equal((await request(files, { ...input, name: '.env' })).status, 400);
+  assert.equal(
+    (await request(files, { ...input, name: 'folder/file' })).status,
+    400,
+  );
+  const writes = await Promise.all([
+    request(files, input),
+    request(files, input),
+  ]);
+  assert.deepEqual(writes.map(({ status }) => status).sort(), [201, 409]);
+  const original = join(shared, folder.name, input.name);
+  assert.equal(await readFile(original, 'utf8'), '');
+  await writeFile(original, 'existing contents');
+  assert.equal((await request(files, input)).status, 409);
+  assert.equal(await readFile(original, 'utf8'), 'existing contents');
+  await symlink(outside, join(shared, folder.name, 'escape'), 'dir');
+  assert.equal(
+    (await request(files, { ...input, path: 'escape' })).status,
+    400,
+  );
+  writable = false;
+  assert.equal((await request('folders', folder)).status, 403);
+  assert.equal((await request(files, input)).status, 403);
 });

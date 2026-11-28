@@ -11,6 +11,7 @@ let lookupEnabled = false;
 let requestedModel;
 let requestedEffort;
 let scoped = false;
+let threadApprovalPolicy;
 let ask = false;
 const flags = process.argv.slice(2);
 const fixtureModel = (
@@ -105,9 +106,11 @@ for await (const line of createInterface({ input: process.stdin })) {
         result: {
           config: {
             features,
-            web_search: flags.includes('web_search="disabled"')
-              ? 'disabled'
-              : 'live',
+            web_search: flags.includes('web_search="live"')
+              ? 'live'
+              : flags.includes('web_search="disabled"')
+                ? 'disabled'
+                : 'cached',
             mcp_servers: {
               fixture: {
                 enabled: !flags.includes('mcp_servers.fixture.enabled=false'),
@@ -123,11 +126,20 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.equal(params.ephemeral, true);
       ask = params.sandbox === 'read-only';
       assert.equal(params.sandbox, ask ? 'read-only' : 'workspace-write');
-      assert.equal(params.approvalPolicy, ask ? 'never' : 'on-request');
+      threadApprovalPolicy = params.approvalPolicy;
+      assert.ok(
+        ask
+          ? threadApprovalPolicy === 'never'
+          : ['never', 'on-request'].includes(threadApprovalPolicy),
+      );
       requestedModel = params.model;
       requestedEffort = params.config?.model_reasoning_effort;
-      if (scoped)
+      if (scoped) {
         assert.ok(flags.includes('mcp_servers.fixture.enabled=false'));
+        assert.ok(
+          flags.includes(ask ? 'web_search="live"' : 'web_search="disabled"'),
+        );
+      }
       assert.equal(params.approvalsReviewer, 'user');
       assert.equal(params.cwd, process.cwd());
       if (lookupEnabled) {
@@ -160,7 +172,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       else
         assert.deepEqual(params.sandboxPolicy.writableRoots, [process.cwd()]);
       assert.equal(params.sandboxPolicy.networkAccess, false);
-      assert.equal(params.approvalPolicy, ask ? 'never' : 'on-request');
+      assert.equal(params.approvalPolicy, threadApprovalPolicy);
+      if (!ask) {
+        assert.equal(params.sandboxPolicy.excludeTmpdirEnvVar, true);
+        assert.equal(params.sandboxPolicy.excludeSlashTmp, true);
+      }
       assert.equal(params.model, requestedModel);
       assert.equal(params.effort, requestedEffort);
       action = params.input[0].text;
@@ -200,8 +216,16 @@ for await (const line of createInterface({ input: process.stdin })) {
       process.stdout.write(
         messages.map((message) => JSON.stringify(message)).join('\n') + '\n',
       );
-      if (action === 'configured ask' || action === 'configured agent') {
+      if (
+        ['configured ask', 'configured agent', 'configured project'].includes(
+          action,
+        )
+      ) {
         assert.equal(ask, action === 'configured ask');
+        assert.equal(
+          threadApprovalPolicy,
+          action === 'configured agent' ? 'on-request' : 'never',
+        );
         assert.equal(scoped, true);
         assert.equal(requestedModel, 'fixture-b');
         assert.equal(requestedEffort, 'high');
@@ -265,14 +289,21 @@ for await (const line of createInterface({ input: process.stdin })) {
         break;
       }
       if (id === 'scoped-approval') {
-        assert.equal(result.decision, ask ? 'decline' : 'accept');
+        assert.equal(
+          result.decision,
+          threadApprovalPolicy === 'never' ? 'decline' : 'accept',
+        );
         send({
           method: 'item/agentMessage/delta',
           params: {
             threadId,
             turnId,
             itemId: 'message',
-            delta: ask ? 'read-only' : 'agent approved',
+            delta: ask
+              ? 'read-only'
+              : threadApprovalPolicy === 'never'
+                ? 'project write, escalation declined'
+                : 'agent approved',
           },
         });
         completed('completed');

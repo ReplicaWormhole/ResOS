@@ -1,8 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { open, readdir, realpath, rename, unlink } from 'node:fs/promises';
+import {
+  link,
+  mkdir,
+  open,
+  readdir,
+  realpath,
+  rename,
+  unlink,
+} from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type {
   WorkspaceEntry,
   WorkspaceFile,
@@ -10,6 +18,7 @@ import type {
 } from '../shared/desktop-api.js';
 
 const maxBytes = 4 * 1024 * 1024;
+export const maxPDFBytes = 32 * 1024 * 1024;
 const directoryFlags =
   constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const readFlags =
@@ -68,15 +77,15 @@ async function inDirectory<T>(
   }
 }
 
-async function readSnapshot(
-  path: string,
-): Promise<WorkspaceFile & { mode: number }> {
+async function readBytes(path: string, limit: number) {
   const file = await open(path, readFlags);
   try {
     const before = await file.stat({ bigint: true });
     if (!before.isFile()) throw new Error('Only regular files can be edited.');
-    if (before.size > maxBytes)
-      throw new Error('The editor supports files up to 4 MiB.');
+    if (before.size > limit)
+      throw new Error(
+        `The editor supports files up to ${limit / (1024 * 1024)} MiB.`,
+      );
     const bytes = Buffer.alloc(Number(before.size) + 1);
     let length = 0;
     while (length < bytes.length) {
@@ -97,22 +106,31 @@ async function readSnapshot(
     ) {
       throw new Error('The file changed while it was being read. Try again.');
     }
-    const content = bytes.subarray(0, length);
-    let text: string;
-    try {
-      text = decoder.decode(content);
-    } catch {
-      throw new Error('The file is not valid UTF-8.');
-    }
-    if (text.includes('\0')) throw new Error('The file contains binary data.');
     return {
-      text,
-      revision: createHash('sha256').update(content).digest('hex'),
+      content: bytes.subarray(0, length),
       mode: Number(before.mode) & 0o777,
     };
   } finally {
     await file.close();
   }
+}
+
+async function readSnapshot(
+  path: string,
+): Promise<WorkspaceFile & { mode: number }> {
+  const { content, mode } = await readBytes(path, maxBytes);
+  let text: string;
+  try {
+    text = decoder.decode(content);
+  } catch {
+    throw new Error('The file is not valid UTF-8.');
+  }
+  if (text.includes('\0')) throw new Error('The file contains binary data.');
+  return {
+    text,
+    revision: createHash('sha256').update(content).digest('hex'),
+    mode,
+  };
 }
 
 async function withFile<T>(
@@ -159,6 +177,28 @@ export async function listDirectory(
   );
 }
 
+export async function createEntry(
+  root: string,
+  parent: string,
+  name: string,
+  kind: WorkspaceEntry['kind'],
+): Promise<WorkspaceEntry> {
+  // The bridge validates the requested leaf. Retain the descriptor-relative
+  // directory walk and exclusive creation used by the workspace boundary.
+  if (components(name).length !== 1) throw new Error('Invalid entry name.');
+  return inDirectory(
+    root,
+    components(parent),
+    async (directory, checkLocation) => {
+      await checkLocation();
+      const destination = join(directory, name);
+      if (kind === 'directory') await mkdir(destination);
+      else await (await open(destination, 'wx', 0o600)).close();
+      return { name, kind };
+    },
+  );
+}
+
 export async function readFile(
   root: string,
   relative: string,
@@ -167,6 +207,62 @@ export async function readFile(
     const { text, revision } = await readSnapshot(path);
     await checkLocation();
     return { text, revision };
+  });
+}
+
+export async function downloadFile(
+  root: string,
+  relative: string,
+): Promise<Buffer> {
+  return withFile(root, relative, async (path, _directory, checkLocation) => {
+    const { content } = await readBytes(path, maxPDFBytes);
+    await checkLocation();
+    return content;
+  });
+}
+
+export async function createPDF(
+  root: string,
+  relative: string,
+  data: Buffer,
+): Promise<WorkspaceEntry> {
+  if (
+    !relative.toLowerCase().endsWith('.pdf') ||
+    data.length > maxPDFBytes ||
+    data.subarray(0, 5).toString('ascii') !== '%PDF-'
+  ) {
+    throw new Error('Invalid PDF.');
+  }
+  return withFile(root, relative, async (path, directory, checkLocation) => {
+    const temporary = join(directory, '.resos-' + randomUUID() + '.tmp');
+    const file = await open(temporary, 'wx', 0o600);
+    try {
+      try {
+        await file.writeFile(data);
+      } finally {
+        await file.close();
+      }
+      await checkLocation();
+      // Publish only the complete file, with exclusive destination creation.
+      await link(temporary, path);
+      return { name: basename(relative), kind: 'file' };
+    } finally {
+      await unlink(temporary);
+    }
+  });
+}
+
+const pendingSaves = new Map<string, Promise<WorkspaceSave>>();
+
+export async function readPDF(root: string, relative: string): Promise<Buffer> {
+  if (!relative.toLowerCase().endsWith('.pdf'))
+    throw new Error('Choose a PDF file.');
+  return withFile(root, relative, async (path, _directory, checkLocation) => {
+    const { content } = await readBytes(path, maxPDFBytes);
+    if (content.subarray(0, 5).toString('ascii') !== '%PDF-')
+      throw new Error('The file has no PDF header.');
+    await checkLocation();
+    return content;
   });
 }
 
@@ -186,33 +282,44 @@ export async function saveFile(
   ) {
     throw new Error('Invalid editor contents or file revision.');
   }
-  return withFile(root, relative, async (path, directory, checkLocation) => {
-    const original = await readSnapshot(path);
-    if (original.revision !== revision) return { status: 'conflict' };
+  const key = join(root, ...components(relative));
+  const previous = pendingSaves.get(key);
+  const save = (async (): Promise<WorkspaceSave> => {
+    await previous?.catch(() => {});
+    return withFile(root, relative, async (path, directory, checkLocation) => {
+      const original = await readSnapshot(path);
+      if (original.revision !== revision) return { status: 'conflict' };
 
-    const temporary = join(directory, '.resos-' + randomUUID() + '.tmp');
-    const file = await open(temporary, 'wx', 0o600);
-    let renamed = false;
-    try {
+      const temporary = join(directory, '.resos-' + randomUUID() + '.tmp');
+      const file = await open(temporary, 'wx', 0o600);
+      let renamed = false;
       try {
-        await file.writeFile(text, 'utf8');
-        await file.chmod(original.mode);
+        try {
+          await file.writeFile(text, 'utf8');
+          await file.chmod(original.mode);
+        } finally {
+          await file.close();
+        }
+        const latest = await readSnapshot(path);
+        if (latest.revision !== revision || latest.mode !== original.mode) {
+          return { status: 'conflict' };
+        }
+        await checkLocation();
+        await rename(temporary, path);
+        renamed = true;
+        return {
+          status: 'saved',
+          revision: createHash('sha256').update(text).digest('hex'),
+        };
       } finally {
-        await file.close();
+        if (!renamed) await unlink(temporary);
       }
-      const latest = await readSnapshot(path);
-      if (latest.revision !== revision || latest.mode !== original.mode) {
-        return { status: 'conflict' };
-      }
-      await checkLocation();
-      await rename(temporary, path);
-      renamed = true;
-      return {
-        status: 'saved',
-        revision: createHash('sha256').update(text).digest('hex'),
-      };
-    } finally {
-      if (!renamed) await unlink(temporary);
-    }
-  });
+    });
+  })();
+  pendingSaves.set(key, save);
+  try {
+    return await save;
+  } finally {
+    if (pendingSaves.get(key) === save) pendingSaves.delete(key);
+  }
 }

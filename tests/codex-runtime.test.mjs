@@ -170,18 +170,25 @@ test('discovers the paginated Codex catalog and rejects unavailable models and e
 test('passes model and effort and enforces distinct Ask and Agent approvals', async (t) => {
   const { cwd, runtime } = await fixture(t);
   const approvals = [];
-  for (const mode of ['ask', 'agent']) {
+  for (const kind of ['ask', 'agent', 'project']) {
+    const mode = kind === 'project' ? 'agent' : kind;
     const identified = [];
     const request = {
       cwd,
       projectId: 'p',
       conversationId: 'chat',
-      question: 'configured ' + mode,
+      question: 'configured ' + kind,
       context: [],
     };
     const chunks = [];
     for await (const chunk of runtime.stream(request, {
-      settings: { harness: 'codex', mode, model: 'fixture-b', effort: 'high' },
+      settings: {
+        harness: 'codex',
+        mode,
+        model: 'fixture-b',
+        effort: 'high',
+        ...(kind === 'project' ? { projectWriteOnly: true } : {}),
+      },
       signal: globalThis.AbortSignal.timeout(5000),
       approve: async (approval) => {
         approvals.push(approval);
@@ -192,7 +199,11 @@ test('passes model and effort and enforces distinct Ask and Agent approvals', as
       chunks.push(chunk);
     assert.equal(
       chunks.join(''),
-      mode === 'ask' ? 'partial read-only' : 'partial agent approved',
+      kind === 'project'
+        ? 'partial project write, escalation declined'
+        : kind === 'agent'
+          ? 'partial agent approved'
+          : 'partial read-only',
     );
     assert.deepEqual(identified, [{ model: 'fixture-b', effort: 'high' }]);
   }

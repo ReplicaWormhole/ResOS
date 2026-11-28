@@ -20,7 +20,10 @@ ResOS stores its existing string offsets; the adapter translates between them.
 Revision lookup serves saved immutable message revisions, and discussion
 creation reuses the notebook's serialized mutation for create-or-return-existing
 behavior. Bridge runs use the normal notebook and job storage and force Codex
-Ask mode. The default app-data notebook persists request and discussion
+Ask mode. Codex Ask runs can use the built-in live web search tool for
+public sources. Ask still uses a read-only command sandbox with command
+network access and escalation disabled. The default app-data notebook
+persists request and discussion
 deduplication across restart.
 
 When `/v1/capabilities` includes `images`, a run request may include one
@@ -30,6 +33,35 @@ passes the saved JPEG to Codex as a local image. The authenticated message
 route `GET /v1/projects/{projectId}/conversations/{conversationId}/messages/{messageId}/image`
 returns the image. Desktop readers can open it from the question in ResOS.
 
+For PROJ-01 and CHAT-01, the bridge advertises `createChat` for scoped creation
+of empty top-level chats. The client supplies a UUID and can retry safely. Set
+`RESOS_BRIDGE_REPO_ROOT` to an absolute directory to allow the paired owner
+token to register Git repositories within that directory. This opts the token
+into expanding the project list. Repository paths are canonicalized and
+restricted to that directory. Project registration leaves files in place and
+returns the existing project for an already registered repository.
+
+For project-scoped Codex edits, set `RESOS_BRIDGE_WRITE_ROOTS` to a
+colon-separated list of approved directories. As configured by the desktop
+service, the owner pairing can request write runs for registered projects
+under those roots. Ask stays the default. Remote writes disable command
+network access and permission escalation. The iPad can stop its write run
+from the originating conversation.
+
+The folder picker lists folders inside the configured
+`RESOS_BRIDGE_REPO_ROOT` and can link ordinary folders. To allow creating
+folders from the picker, include that shared root in
+`RESOS_BRIDGE_WRITE_ROOTS`. Within registered projects under those roots,
+the file browser can create new directories and empty files. Creation is
+exclusive and uses the same no-symlink workspace traversal as file reads.
+
+BoardGPT's PDF workspace (IDE-02 and CHAT-01) uses the optional
+`projectPDFs` capability and the authenticated, read-only
+`GET /v1/projects/{id}/workspace-pdf?path=...` endpoint. It serves regular
+PDF files up to 32 MiB using the same project and path checks as text
+previews. Pencil markup is stored on the iPad; only an explicitly sent page
+image is included in the notebook prompt.
+
 Local verification uses `RESOS_RUNTIME=demo`, a temporary notebook and project,
 and a loopback listener. Run it with:
 
@@ -37,3 +69,23 @@ and a loopback listener. Run it with:
 npm run build
 node --test tests/bridge.test.mjs
 ```
+
+### Document downloads and saves
+
+`workspaceDownload` enables project-scoped downloads at
+`GET /v1/projects/{projectId}/workspace-download?path=…`. ResOS returns up to
+32 MiB of original bytes as `application/octet-stream` with no-store caching.
+Hidden paths, symlinks, directories, and files over the limit are rejected.
+
+Text reads return a SHA-256 revision alongside the UTF-8 text. Projects
+advertising `workspaceEdit` accept `POST` at `workspace-file?path=…` with
+`{revision,text}`. A successful response carries the new revision. A stale
+revision returns 409. ResOS serializes saves targeting the same path in its
+process and rechecks the file before atomic replacement.
+
+Projects advertising `workspaceSavePDF` accept an `application/pdf` body at
+`POST .../workspace-pdf?path=…`. The destination is a visible project-relative
+PDF path with an existing parent, and the limit is 32 MiB. ResOS publishes
+the completed file atomically, returns 201 with the file entry, and returns
+409 on a name collision. Both write routes require the existing scoped
+project write grant.

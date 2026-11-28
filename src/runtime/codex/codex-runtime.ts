@@ -45,10 +45,9 @@ const disabledFeatures = [
   'in_app_local_automation',
 ];
 
-const scopedOverrides = [
-  ...disabledFeatures.map((feature) => 'features.' + feature + '=false'),
-  'web_search="disabled"',
-];
+const scopedOverrides = disabledFeatures.map(
+  (feature) => 'features.' + feature + '=false',
+);
 
 export class CodexRuntime implements ChatRuntime {
   readonly supportsNotebookLookup = true;
@@ -99,7 +98,11 @@ export class CodexRuntime implements ChatRuntime {
   }
 
   async listModels(cwd: string): Promise<HarnessModel[]> {
-    const client = await this.connect(cwd, scopedOverrides, false);
+    const client = await this.connect(
+      cwd,
+      [...scopedOverrides, 'web_search="disabled"'],
+      false,
+    );
     try {
       return await codexModels(client);
     } finally {
@@ -114,8 +117,13 @@ export class CodexRuntime implements ChatRuntime {
     const experimental = !!controls.lookupNotebook;
     const open = (overrides: readonly string[]) =>
       this.connect(cwd, overrides, experimental, controls.signal);
-    let client = await open(controls.settings ? scopedOverrides : []);
-    if (!controls.settings) return client;
+    if (!controls.settings) return open([]);
+    const webSearch = controls.settings.mode === 'ask' ? 'live' : 'disabled';
+    const overrides = [
+      ...scopedOverrides,
+      'web_search=' + JSON.stringify(webSearch),
+    ];
+    let client = await open(overrides);
     const cancel = () => client.close();
     controls.signal.addEventListener('abort', cancel, { once: true });
     try {
@@ -134,14 +142,13 @@ export class CodexRuntime implements ChatRuntime {
           );
         this.disconnect(client);
         client = await open([
-          ...scopedOverrides,
+          ...overrides,
           ...servers.map((name) => 'mcp_servers.' + name + '.enabled=false'),
         ]);
         config = await read();
       }
       const features = object(config.features);
       if (
-        config.web_search !== 'disabled' ||
         disabledFeatures.some((feature) => features[feature] !== false) ||
         enabledMcp(config).length
       ) {
@@ -149,6 +156,10 @@ export class CodexRuntime implements ChatRuntime {
           'Codex could not verify that external tools are disabled for this scoped run.',
         );
       }
+      if (config.web_search !== webSearch)
+        throw new Error(
+          'Codex could not verify the requested web search mode.',
+        );
       return client;
     } catch (error) {
       this.disconnect(client);
@@ -165,7 +176,8 @@ export class CodexRuntime implements ChatRuntime {
     controls.signal.throwIfAborted();
     const client = await this.scopedClient(request.cwd, controls);
     const ask = controls.settings?.mode === 'ask';
-    const approvalPolicy = ask ? 'never' : 'on-request';
+    const approvalPolicy =
+      ask || controls.settings?.projectWriteOnly ? 'never' : 'on-request';
     const events = new EventEmitter();
     const notifications = on(events, 'message');
     let threadId: string | undefined;
@@ -305,7 +317,10 @@ export class CodexRuntime implements ChatRuntime {
         const expires = new AbortController();
         requests.set(id, expires);
         const decide =
-          !ask && scope && reviewable && !controls.signal.aborted
+          approvalPolicy === 'on-request' &&
+          scope &&
+          reviewable &&
+          !controls.signal.aborted
             ? controls.approve({ kind, detail }, expires.signal)
             : Promise.resolve(false);
         void decide

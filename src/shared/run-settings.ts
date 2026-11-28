@@ -12,10 +12,13 @@ export const harnessLabels: Record<Harness, string> = {
 
 export function validRunSettings(value: unknown): value is RunSettings {
   if (!value || typeof value !== 'object') return false;
-  const { harness, mode, model, effort } = value as RunSettings;
+  const { harness, mode, projectWriteOnly, model, effort } =
+    value as RunSettings;
   return (
     validHarness(harness) &&
     (mode === 'ask' || (harness !== 'demo' && mode === 'agent')) &&
+    (projectWriteOnly === undefined ||
+      (projectWriteOnly === true && harness === 'codex' && mode === 'agent')) &&
     (model === undefined || (harness !== 'demo' && validSettingId(model))) &&
     (effort === undefined || (model !== undefined && validSettingId(effort)))
   );

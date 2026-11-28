@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { realpath, stat } from 'node:fs/promises';
-import { basename, isAbsolute } from 'node:path';
+import { lstat, realpath, stat } from 'node:fs/promises';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Project } from '../shared/desktop-api.js';
 import { readJson, replaceJson } from '../storage/local-json.js';
 
@@ -51,6 +51,8 @@ function isProject(value: unknown): value is SavedProject {
   );
 }
 
+export class InvalidRepositoryError extends Error {}
+
 export class ProjectRegistry {
   private pendingWrite: Promise<unknown> = Promise.resolve();
 
@@ -80,9 +82,20 @@ export class ProjectRegistry {
     return data.projects;
   }
 
-  add(folder: string): Promise<Project> {
+  add(
+    folder: string,
+    sharedRoot?: string,
+    requireRepository = true,
+  ): Promise<Project> {
     return this.mutate(async (projects) => {
-      const root = await resolveFolder(folder);
+      const root =
+        sharedRoot === undefined
+          ? await resolveFolder(folder)
+          : await this.resolveSharedFolder(
+              folder,
+              sharedRoot,
+              requireRepository,
+            );
       const existing = projects.find((project) => project.root === root);
       if (existing) {
         if (!existing.removed) return existing;
@@ -138,6 +151,37 @@ export class ProjectRegistry {
       projects[index] = updated;
       return updated;
     });
+  }
+
+  private async resolveSharedFolder(
+    folder: string,
+    sharedRoot: string,
+    requireRepository: boolean,
+  ): Promise<string> {
+    try {
+      const allowed = await resolveFolder(sharedRoot);
+      if (!requireRepository && allowed !== sharedRoot)
+        throw new InvalidRepositoryError();
+      const candidate = resolve(allowed, folder);
+      const root = await resolveFolder(candidate);
+      const within = relative(allowed, root);
+      if (
+        within === '..' ||
+        within.startsWith('..' + sep) ||
+        isAbsolute(within)
+      )
+        throw new InvalidRepositoryError();
+      if (requireRepository) {
+        const marker = await lstat(join(root, '.git'));
+        if (!marker.isDirectory() && !marker.isFile())
+          throw new InvalidRepositoryError();
+      } else if (!within || root !== candidate) {
+        throw new InvalidRepositoryError();
+      }
+      return root;
+    } catch {
+      throw new InvalidRepositoryError();
+    }
   }
 
   private mutate(

@@ -17,6 +17,7 @@ import {
   resolvePassage,
   validAddress,
 } from '../notebook/discussions.js';
+import { isAvailable } from '../projects/project-registry.js';
 import type { NotebookStore } from '../notebook/notebook-store.js';
 import {
   MAX_LOOKUP_QUERY,
@@ -204,17 +205,25 @@ export class ChatService {
     return deleted;
   }
 
-  create(projectId: string): Promise<Conversation> {
-    return this.notebook.change((chats) => {
+  async create(projectId: string, requestedId?: string): Promise<Conversation> {
+    const result = await this.notebook.change((chats) => {
+      const existing =
+        requestedId &&
+        chats.find(
+          (chat) => chat.projectId === projectId && chat.id === requestedId,
+        );
+      if (existing) return { chat: existing, created: false };
       const chat: Conversation = {
-        id: randomUUID(),
+        id: requestedId ?? randomUUID(),
         projectId,
         title: 'New chat',
         turns: [],
       };
       chats.push(chat);
-      return chat;
+      return { chat, created: true };
     });
+    if (requestedId && result.created) this.notifyChanged(projectId);
+    return result.chat;
   }
 
   async createFileChat(
@@ -363,10 +372,11 @@ export class ChatService {
     if (value === undefined) return;
     if (!validRunSettings(value) || value.harness !== this.runtimeMode)
       throw new Error('The requested harness or run settings are unavailable.');
-    const { harness, mode, model, effort } = value;
+    const { harness, mode, projectWriteOnly, model, effort } = value;
     return {
       harness,
       mode,
+      ...(projectWriteOnly ? { projectWriteOnly } : {}),
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
     };
@@ -757,6 +767,8 @@ export class ChatService {
     let lookupCount = 0;
     try {
       this.notifyChanged(projectId);
+      if (job.settings?.projectWriteOnly && !(await isAvailable(job.cwd)))
+        throw new Error('The project folder is no longer available.');
       for await (const chunk of this.runtime.stream(request, {
         signal,
         initialInput: job.input?.initialText,

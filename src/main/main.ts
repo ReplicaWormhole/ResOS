@@ -9,8 +9,13 @@ import {
 } from 'electron';
 import type { IpcMainInvokeEvent } from 'electron';
 import { randomBytes } from 'node:crypto';
-import { chmod, readFile as readStoredFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import {
+  chmod,
+  readFile as readStoredFile,
+  realpath,
+  writeFile,
+} from 'node:fs/promises';
+import { delimiter, isAbsolute, join, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { BridgeServer } from '../bridge/bridge-server.js';
 import { ChatService } from '../jobs/chat-service.js';
@@ -366,6 +371,28 @@ async function openWindow(): Promise<void> {
       await writeFile(tokenPath, `${token}\n`, { mode: 0o600 });
     }
     await chmod(tokenPath, 0o600);
+    const configuredShare = process.env.RESOS_BRIDGE_REPO_ROOT;
+    const repoRoot =
+      configuredShare && isAbsolute(configuredShare)
+        ? await realpath(configuredShare).catch(() => undefined)
+        : undefined;
+    const writeRoots = (
+      await Promise.all(
+        (process.env.RESOS_BRIDGE_WRITE_ROOTS ?? '')
+          .split(delimiter)
+          .filter(isAbsolute)
+          .map((root) => realpath(root).catch(() => '')),
+      )
+    ).filter(Boolean);
+    const canWritePath = async (path: string) =>
+      writeRoots.some((root) => {
+        const within = relative(root, path);
+        return (
+          !isAbsolute(within) &&
+          within !== '..' &&
+          !within.startsWith('..' + sep)
+        );
+      }) && (await isAvailable(path));
     const bridge = new BridgeServer({
       token: {
         value: token,
@@ -373,6 +400,19 @@ async function openWindow(): Promise<void> {
           new Set((await registry.list()).map((project) => project.id)),
       },
       projects: () => registry.list(),
+      ...(repoRoot
+        ? {
+            addProject: (path: string) => registry.add(path, repoRoot),
+            folderPicker: {
+              root: repoRoot,
+              addFolder: (path: string) => registry.add(path, repoRoot, false),
+              canCreate: () => canWritePath(repoRoot),
+            },
+          }
+        : {}),
+      ...(writeRoots.length
+        ? { canWrite: ({ root }: Project) => canWritePath(root) }
+        : {}),
       chats,
       runtime: runtimeMode,
     });

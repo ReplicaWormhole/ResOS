@@ -2,7 +2,22 @@ import { Buffer } from 'node:buffer';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
+import {
+  validSettingId,
+  validateModelSelection,
+} from '../shared/run-settings.js';
 import type { Project } from '../shared/desktop-api.js';
+import {
+  createEntry,
+  createPDF,
+  downloadFile,
+  listDirectory,
+  maxPDFBytes,
+  readFile,
+  readPDF,
+  saveFile,
+} from '../workspace/workspace-files.js';
+import { InvalidRepositoryError } from '../projects/project-registry.js';
 import type { ChatService } from '../jobs/chat-service.js';
 import { locateMessage, revisionsOf } from '../shared/message-history.js';
 import type {
@@ -10,6 +25,7 @@ import type {
   Conversation,
   MessageRevision,
   Passage,
+  RunSettings,
 } from '../shared/notebook-api.js';
 const identifier = /^[A-Za-z0-9_-]{1,128}$/;
 const maxBodyBytes = 64 * 1024;
@@ -33,6 +49,13 @@ export interface BridgeToken {
 export interface BridgeOptions {
   readonly token: BridgeToken;
   readonly projects: () => Promise<readonly Project[]>;
+  readonly addProject?: (path: string) => Promise<Project>;
+  readonly canWrite?: (project: Project) => Promise<boolean>;
+  readonly folderPicker?: {
+    readonly root: string;
+    readonly addFolder: (path: string) => Promise<Project>;
+    readonly canCreate: () => Promise<boolean>;
+  };
   readonly chats: ChatService;
   readonly runtime: 'demo' | 'codex';
 }
@@ -49,6 +72,7 @@ interface BridgeRun {
   id: string;
   requestId: string;
   status: ChatJob['status'];
+  projectWrite?: true;
   error?: string;
   activity?: ChatJob['activity'];
 }
@@ -58,6 +82,7 @@ function wireRun(job: ChatJob): BridgeRun {
     id: job.id,
     requestId: job.requestId ?? job.id,
     status: job.status,
+    ...(job.settings?.projectWriteOnly ? { projectWrite: true as const } : {}),
     ...(job.activity ? { activity: job.activity } : {}),
     ...(job.status === 'failed'
       ? { error: 'The run failed. See ResOS for details.' }
@@ -191,10 +216,58 @@ function snapshot(
   };
 }
 
-async function readJson(
+function visiblePath(path: unknown): path is string {
+  return (
+    typeof path === 'string' &&
+    path.length <= 4096 &&
+    (path === '' ||
+      path
+        .split('/')
+        .every((part) => part && !part.startsWith('.') && !part.includes('\0')))
+  );
+}
+
+async function createBridgeEntry(
   request: IncomingMessage,
-  limit = maxBodyBytes,
-): Promise<unknown> {
+  root: string,
+  foldersOnly: boolean,
+) {
+  const body = await readJson(request);
+  if (
+    !body ||
+    typeof body !== 'object' ||
+    !('path' in body) ||
+    !visiblePath(body.path) ||
+    !('name' in body) ||
+    typeof body.name !== 'string' ||
+    !body.name.trim() ||
+    body.name.includes('/') ||
+    body.name.startsWith('.') ||
+    Buffer.byteLength(body.name) > 255 ||
+    Array.from(body.name).some((character) => character.charCodeAt(0) < 32) ||
+    !('kind' in body) ||
+    (body.kind !== 'directory' && (foldersOnly || body.kind !== 'file'))
+  )
+    throw new BridgeHttpError(400, 'Enter a valid file or folder name.');
+  try {
+    return await createEntry(root, body.path, body.name, body.kind);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST')
+      throw new BridgeHttpError(
+        409,
+        'A file or folder with that name already exists.',
+      );
+    throw new BridgeHttpError(
+      400,
+      'Could not create the entry in this folder.',
+    );
+  }
+}
+
+async function readBody(
+  request: IncomingMessage,
+  limit: number,
+): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request) {
@@ -204,10 +277,16 @@ async function readJson(
       throw new BridgeHttpError(400, 'Request body is too large.');
     chunks.push(data);
   }
+  return Buffer.concat(chunks, size);
+}
+
+async function readJson(
+  request: IncomingMessage,
+  limit = maxBodyBytes,
+): Promise<unknown> {
+  const body = await readBody(request, limit);
   try {
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(
-      Buffer.concat(chunks),
-    );
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(body);
     return JSON.parse(text) as unknown;
   } catch {
     throw new BridgeHttpError(400, 'Request body must be valid JSON.');
@@ -369,6 +448,17 @@ export class BridgeServer {
     schedule();
   }
 
+  private async modelCatalog(project: Project) {
+    try {
+      return await this.options.chats.harnessCatalog(project.root);
+    } catch {
+      throw new BridgeHttpError(
+        503,
+        'ResOS could not load the Codex model catalog.',
+      );
+    }
+  }
+
   private async handle(
     request: IncomingMessage,
     response: ServerResponse,
@@ -399,9 +489,111 @@ export class BridgeServer {
             'runEvents',
             'runContext',
             'chatTree',
+            'createChat',
+            'projectFiles',
+            'projectPDFs',
+            'workspaceDownload',
+            ...(this.options.runtime === 'codex' ? ['runModelSettings'] : []),
+            ...(this.options.canWrite && this.options.runtime === 'codex'
+              ? ['projectWriteRuns']
+              : []),
+            ...(this.options.folderPicker ? ['folderPicker'] : []),
+            ...((await this.options.folderPicker?.canCreate())
+              ? ['sharedFolderCreate']
+              : []),
+            ...(this.options.addProject ? ['addProject'] : []),
           ],
         });
         return;
+      }
+      if (
+        request.method === 'POST' &&
+        parts.length === 2 &&
+        parts[0] === 'v1' &&
+        parts[1] === 'projects' &&
+        this.options.addProject
+      ) {
+        const body = await readJson(request);
+        const path =
+          body && typeof body === 'object' && 'path' in body
+            ? body.path
+            : undefined;
+        if (
+          typeof path !== 'string' ||
+          !path.trim() ||
+          path.length > 4096 ||
+          Array.from(path).some((character) => character.charCodeAt(0) < 32)
+        )
+          throw new BridgeHttpError(400, 'Enter a Linux repository path.');
+        try {
+          const { id, name } = await this.options.addProject(path.trim());
+          send(response, 200, { id, name });
+        } catch (error) {
+          if (!(error instanceof InvalidRepositoryError)) throw error;
+          throw new BridgeHttpError(
+            400,
+            'Choose an existing Git repository inside the folder shared by ResOS.',
+          );
+        }
+        return;
+      }
+      const picker = this.options.folderPicker;
+      if (picker && parts[0] === 'v1' && parts[1] === 'folders') {
+        if (parts.length === 2 && request.method === 'GET') {
+          const path = url.searchParams.get('path') ?? '';
+          if (!visiblePath(path))
+            throw new BridgeHttpError(404, 'Folder not found.');
+          try {
+            const entries = await listDirectory(picker.root, path);
+            send(
+              response,
+              200,
+              entries.filter(
+                ({ kind, name }) =>
+                  kind === 'directory' && !name.startsWith('.'),
+              ),
+            );
+          } catch {
+            throw new BridgeHttpError(404, 'Folder not found.');
+          }
+          return;
+        }
+        if (parts.length === 2 && request.method === 'POST') {
+          if (!(await picker.canCreate()))
+            throw new BridgeHttpError(403, 'Folder creation is disabled here.');
+          send(
+            response,
+            201,
+            await createBridgeEntry(request, picker.root, true),
+          );
+          return;
+        }
+        if (
+          parts.length === 3 &&
+          parts[2] === 'project' &&
+          request.method === 'POST'
+        ) {
+          const body = await readJson(request);
+          if (
+            !body ||
+            typeof body !== 'object' ||
+            !('path' in body) ||
+            !visiblePath(body.path) ||
+            !body.path
+          )
+            throw new BridgeHttpError(
+              400,
+              'Choose a folder inside the shared directory.',
+            );
+          try {
+            const { id, name } = await picker.addFolder(body.path);
+            send(response, 200, { id, name });
+          } catch (error) {
+            if (!(error instanceof InvalidRepositoryError)) throw error;
+            throw new BridgeHttpError(404, 'Folder not found.');
+          }
+          return;
+        }
       }
       const projectIds = await this.options.token.projectIds();
       const projects = (await this.options.projects()).filter((project) =>
@@ -432,6 +624,155 @@ export class BridgeServer {
       if (
         request.method === 'GET' &&
         parts.length === 4 &&
+        parts[3] === 'models' &&
+        this.options.runtime === 'codex'
+      ) {
+        const { models } = await this.modelCatalog(project);
+        send(response, 200, { models });
+        return;
+      }
+      if (
+        request.method === 'POST' &&
+        parts.length === 4 &&
+        parts[3] === 'workspace'
+      ) {
+        if (!(await this.options.canWrite?.(project)))
+          throw new BridgeHttpError(
+            403,
+            'File and folder creation is disabled for this project.',
+          );
+        send(
+          response,
+          201,
+          await createBridgeEntry(request, project.root, false),
+        );
+        return;
+      }
+      if (
+        request.method === 'POST' &&
+        parts.length === 4 &&
+        (parts[3] === 'workspace-file' || parts[3] === 'workspace-pdf')
+      ) {
+        if (!(await this.options.canWrite?.(project)))
+          throw new BridgeHttpError(
+            403,
+            'File writes are disabled for this project.',
+          );
+        const path = url.searchParams.get('path');
+        if (!visiblePath(path) || !path)
+          throw new BridgeHttpError(400, 'Choose a visible project file.');
+        if (parts[3] === 'workspace-file') {
+          const body = await readJson(request, 24 * 1024 * 1024 + 1024);
+          if (
+            !body ||
+            typeof body !== 'object' ||
+            !('revision' in body) ||
+            typeof body.revision !== 'string' ||
+            !('text' in body) ||
+            typeof body.text !== 'string'
+          )
+            throw new BridgeHttpError(
+              400,
+              'Enter valid text and a file revision.',
+            );
+          if (!(await this.options.canWrite?.(project)))
+            throw new BridgeHttpError(
+              403,
+              'File writes are disabled for this project.',
+            );
+          const result = await saveFile(
+            project.root,
+            path,
+            body.revision,
+            body.text,
+          ).catch(() => {
+            throw new BridgeHttpError(400, 'Could not save this project file.');
+          });
+          if (result.status === 'conflict')
+            throw new BridgeHttpError(
+              409,
+              'This file changed on Linux. Your draft was kept.',
+            );
+          send(response, 200, { revision: result.revision });
+        } else {
+          if (request.headers['content-type'] !== 'application/pdf')
+            throw new BridgeHttpError(400, 'Upload a PDF document.');
+          const bytes = await readBody(request, maxPDFBytes);
+          if (!(await this.options.canWrite?.(project)))
+            throw new BridgeHttpError(
+              403,
+              'File writes are disabled for this project.',
+            );
+          try {
+            send(response, 201, await createPDF(project.root, path, bytes));
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'EEXIST')
+              throw new BridgeHttpError(
+                409,
+                'A file or folder with that name already exists.',
+              );
+            throw new BridgeHttpError(
+              400,
+              'Could not save a new PDF at this path.',
+            );
+          }
+        }
+        return;
+      }
+      if (
+        request.method === 'GET' &&
+        parts.length === 4 &&
+        (parts[3] === 'workspace' ||
+          parts[3] === 'workspace-file' ||
+          parts[3] === 'workspace-pdf' ||
+          parts[3] === 'workspace-download')
+      ) {
+        const path = url.searchParams.get('path') ?? '';
+        if (!visiblePath(path))
+          throw new BridgeHttpError(404, 'File or folder not found.');
+        try {
+          if (parts[3] === 'workspace') {
+            const entries = await listDirectory(project.root, path);
+            send(
+              response,
+              200,
+              entries.filter(({ name }) => !name.startsWith('.')),
+            );
+          } else if (
+            parts[3] === 'workspace-pdf' ||
+            parts[3] === 'workspace-download'
+          ) {
+            const isPDF = parts[3] === 'workspace-pdf';
+            const bytes = isPDF
+              ? await readPDF(project.root, path)
+              : await downloadFile(project.root, path);
+            response.writeHead(200, {
+              'Content-Type': isPDF
+                ? 'application/pdf'
+                : 'application/octet-stream',
+              'Content-Length': bytes.length,
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+            });
+            response.end(bytes);
+          } else {
+            send(response, 200, await readFile(project.root, path));
+          }
+        } catch {
+          throw new BridgeHttpError(
+            404,
+            parts[3] === 'workspace-pdf'
+              ? 'PDF is unavailable. Project PDFs can be up to 32 MiB.'
+              : parts[3] === 'workspace-download'
+                ? 'Download is unavailable. Files can be up to 32 MiB.'
+                : 'File or folder is unavailable. Previews support UTF-8 text up to 4 MiB.',
+          );
+        }
+        return;
+      }
+      if (
+        request.method === 'GET' &&
+        parts.length === 4 &&
         parts[3] === 'conversations'
       ) {
         const conversations = await this.options.chats.list(project.id);
@@ -444,6 +785,46 @@ export class BridgeServer {
             ...(source ? { parentId: source.conversationId } : {}),
           })),
         );
+        return;
+      }
+      if (
+        request.method === 'POST' &&
+        parts.length === 4 &&
+        parts[3] === 'conversations'
+      ) {
+        const body = await readJson(request);
+        const id =
+          body && typeof body === 'object' && 'id' in body
+            ? body.id
+            : undefined;
+        if (
+          typeof id !== 'string' ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+            id,
+          )
+        )
+          throw new BridgeHttpError(400, 'Invalid new chat ID.');
+        const { title } = await this.options.chats.create(project.id, id);
+        send(response, 200, { id, title });
+        return;
+      }
+      if (
+        request.method === 'GET' &&
+        parts.length === 4 &&
+        parts[3] === 'capabilities'
+      ) {
+        send(response, 200, {
+          features: (await this.options.canWrite?.(project))
+            ? [
+                'workspaceCreate',
+                'workspaceEdit',
+                'workspaceSavePDF',
+                ...(this.options.runtime === 'codex'
+                  ? ['projectWriteRuns']
+                  : []),
+              ]
+            : [],
+        });
         return;
       }
       const conversations = await this.options.chats.list(project.id);
@@ -543,9 +924,45 @@ export class BridgeServer {
       }
       if (
         request.method === 'POST' &&
-        parts.length === 6 &&
-        parts[5] === 'runs'
+        parts.length === 8 &&
+        parts[5] === 'runs' &&
+        parts[7] === 'stop'
       ) {
+        const job = conversation.turns
+          .flatMap(({ jobs }) => jobs)
+          .find(
+            ({ id, settings }) => id === parts[6] && settings?.projectWriteOnly,
+          );
+        if (!job)
+          throw new BridgeHttpError(404, 'Write-enabled run not found.');
+        try {
+          if (job.status === 'queued' || job.status === 'running')
+            await this.options.chats.stop(project.id, job.id);
+        } catch (error) {
+          if (
+            !(error instanceof Error) ||
+            error.message !== 'This job is no longer pending.'
+          )
+            throw error;
+        }
+        send(response, 200, { stopped: true });
+        return;
+      }
+      const projectWrite = parts.length === 7 && parts[6] === 'write';
+      if (
+        request.method === 'POST' &&
+        parts[5] === 'runs' &&
+        (parts.length === 6 || projectWrite)
+      ) {
+        if (
+          projectWrite &&
+          (this.options.runtime !== 'codex' ||
+            !(await this.options.canWrite?.(project)))
+        )
+          throw new BridgeHttpError(
+            403,
+            'File edits are disabled for this project.',
+          );
         if (
           !request.headers['content-type']
             ?.toLowerCase()
@@ -576,6 +993,40 @@ export class BridgeServer {
         }
         const image =
           'imageJPEG' in body ? readImageUpload(body.imageJPEG) : undefined;
+        const model = 'model' in body ? body.model : undefined;
+        const effort = 'effort' in body ? body.effort : undefined;
+        if (
+          (model !== undefined &&
+            (!validSettingId(model) || this.options.runtime !== 'codex')) ||
+          (effort !== undefined &&
+            (model === undefined || !validSettingId(effort)))
+        ) {
+          throw new BridgeHttpError(
+            400,
+            'Select a supported model and thinking level.',
+          );
+        }
+        const settings: RunSettings = {
+          ...(projectWrite
+            ? { harness: 'codex', mode: 'agent', projectWriteOnly: true }
+            : { harness: this.options.runtime, mode: 'ask' }),
+          ...(typeof model === 'string' ? { model } : {}),
+          ...(typeof effort === 'string' ? { effort } : {}),
+        };
+        const replay = conversation.turns.some(
+          ({ jobs }) => jobs[0]?.requestId === body.requestId,
+        );
+        if (settings.model && !replay) {
+          const { models } = await this.modelCatalog(project);
+          try {
+            validateModelSelection(models, settings);
+          } catch {
+            throw new BridgeHttpError(
+              400,
+              'The selected model or thinking level is unavailable.',
+            );
+          }
+        }
         try {
           const created = await this.options.chats.send(
             project,
@@ -586,7 +1037,7 @@ export class BridgeServer {
             [],
             {
               lookupEnabled: false,
-              settings: { harness: this.options.runtime, mode: 'ask' },
+              settings,
             },
             image,
           );
