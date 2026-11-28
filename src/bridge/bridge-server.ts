@@ -79,6 +79,7 @@ interface BridgeRun {
   canSteer?: boolean;
   steering?: ChatJob['steering'];
   queueNext?: true;
+  questionId?: string;
 }
 
 function remoteControlAllowed(
@@ -231,7 +232,8 @@ function snapshot(
           source: answer?.text ?? job.answer,
         });
       }
-      runs.push(wireRun(job, live));
+      const run = wireRun(job, live);
+      runs.push(live ? { ...run, questionId: turn.id } : run);
     }
   }
   const discussions = conversations
@@ -638,6 +640,7 @@ export class BridgeServer {
             'chatTree',
             'recentAnswers',
             'createChat',
+            'renameChat',
             'projectFiles',
             'projectPDFs',
             'workspaceDownload',
@@ -1067,6 +1070,33 @@ export class BridgeServer {
       const conversation = conversations.find(({ id }) => id === parts[4]);
       if (!conversation) {
         send(response, 404, { error: 'Conversation not found.' });
+        return;
+      }
+      if (
+        request.method === 'POST' &&
+        parts.length === 6 &&
+        parts[5] === 'rename'
+      ) {
+        const body = await readJson(request);
+        const title =
+          body &&
+          typeof body === 'object' &&
+          'title' in body &&
+          typeof body.title === 'string'
+            ? body.title.trim()
+            : '';
+        if (!title || title.length > 120 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(title))
+          throw new BridgeHttpError(
+            400,
+            'Enter a chat title of 1 to 120 characters on one line.',
+          );
+        const renamed = await this.options.chats.rename(
+          project.id,
+          conversation.id,
+          title,
+        );
+        if (!renamed) throw new BridgeHttpError(404, 'Conversation not found.');
+        send(response, 200, { id: renamed.id, title: renamed.title });
         return;
       }
       if (request.method === 'GET' && parts.length === 5) {

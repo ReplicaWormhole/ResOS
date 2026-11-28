@@ -25,6 +25,7 @@
     {
       "id": "run-1",
       "requestId": "fixture-request-1",
+      "questionId": "question-1",
       "status": "running",
       "turnId": "turn-1",
       "canSteer": false,
@@ -72,6 +73,7 @@
     {
       "id": "run-2",
       "requestId": "fixture-request-2",
+      "questionId": "question-2",
       "status": "queued",
       "queueNext": true,
       "canSteer": false

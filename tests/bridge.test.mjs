@@ -681,6 +681,7 @@ test('Bridge discussions preserve UTF-8 anchors, revisions, nesting, and demo As
       'chatTree',
       'recentAnswers',
       'createChat',
+      'renameChat',
       'projectFiles',
       'projectPDFs',
       'workspaceDownload',
@@ -1246,18 +1247,69 @@ test('Bridge links allowed repositories and creates retryable, project-scoped ch
   );
   assert.deepEqual(await (await request(chatPath(project.id))).json(), [saved]);
 
+  const conversation = chatPath(project.id) + '/' + body.id;
+  assert.deepEqual((await (await request(conversation)).json()).messages, []);
+  const rename = conversation + '/rename';
+  assert.ok(features.includes('renameChat'));
+  for (const title of [
+    '',
+    '  ',
+    'line\nbreak',
+    'bad\u0000',
+    '𐐀'.repeat(61),
+    42,
+  ]) {
+    assert.equal((await request(rename, { title })).status, 400);
+  }
+  assert.equal(
+    (await request(rename, { title: 'Denied' }, 'wrong')).status,
+    401,
+  );
+  assert.equal(
+    (
+      await request(chatPath(hidden.id) + '/' + body.id + '/rename', {
+        title: 'Denied',
+      })
+    ).status,
+    404,
+  );
+  assert.equal(
+    (
+      await request(chatPath(project.id) + '/missing/rename', {
+        title: 'Missing',
+      })
+    ).status,
+    404,
+  );
+  const renamed = { id: saved.id, title: 'Étude notes' };
+  const result = await request(rename, { title: '  Étude notes  ' });
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), renamed);
+  assert.deepEqual(await (await request(chatPath(project.id))).json(), [
+    renamed,
+  ]);
+  const firstRun = await request(conversation + '/runs', {
+    requestId: 'renamed-first-message',
+    source: 'Keep the title',
+  });
+  assert.equal(firstRun.status, 202);
+  const run = await firstRun.json();
+  await waitFor(async () => {
+    const snapshot = await (await request(conversation)).json();
+    return snapshot.runs.some(
+      ({ id, status }) => id === run.id && status === 'complete',
+    );
+  });
   const reopened = new ChatService(
     new NotebookStore(notebookFile),
     demoRuntime,
     () => {},
   );
-  assert.equal((await reopened.create(project.id, body.id)).id, body.id);
-  assert.equal((await reopened.list(project.id)).length, 1);
-  assert.deepEqual(
-    (await (await request(chatPath(project.id) + '/' + body.id)).json())
-      .messages,
-    [],
+  assert.equal(
+    (await reopened.create(project.id, body.id)).title,
+    renamed.title,
   );
+  assert.equal((await reopened.list(project.id)).length, 1);
 });
 
 test('Bridge write runs require scoped opt-in and can be stopped without changing the saved permission', async (t) => {
@@ -1601,6 +1653,12 @@ test(
     const afterReconnect = await state();
     assert.equal(afterReconnect.runs[1].queueNext, true);
     assert.equal(afterReconnect.runs[1].status, 'queued');
+    assert.equal(
+      afterReconnect.messages.find(
+        ({ id }) => id === afterReconnect.runs[1].questionId,
+      )?.source,
+      'queued follow-up',
+    );
     const oldClient = await json(base);
     assert.equal('pendingRequests' in oldClient, false);
     assert.equal('turnId' in oldClient.runs[0], false);

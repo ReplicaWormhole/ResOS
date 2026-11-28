@@ -197,6 +197,7 @@ export interface Conversation {
   id: string;
   projectId: string;
   title: string;
+  customTitle?: true;
   turns: ChatTurn[];
   source?: DiscussionSource;
   fileSource?: FileSource;

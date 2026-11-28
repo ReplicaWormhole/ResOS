@@ -26,6 +26,10 @@ network access and escalation disabled. The default app-data notebook
 persists request and discussion
 deduplication across restart.
 
+When `renameChat` is advertised, a pairing can rename a chat within an
+accessible project. ResOS validates the title and persists it with the
+conversation atomically so the first message preserves the explicit title.
+
 `GET /v1/recent-answers` returns up to 50 dated, completed replies, newest
 first, from projects allowed by the current pairing. It returns preview text
 and IDs for opening the original reply. The route reads stored notebook data

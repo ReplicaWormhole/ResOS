@@ -35,6 +35,10 @@ The run has `id`, `requestId`, `status`, and an optional human-readable `error`.
 
 Deduplicate the request ID within the conversation, including after a restart. A repeated request with identical source returns the original run. The same ID with a changed source returns 409. Use 401 for invalid credentials, 404 for missing or inaccessible resources, and 400 for invalid input. An error body can contain a user-facing `error` string. Avoid exposing filesystem paths or secrets in bridge responses.
 
+### Renaming chats
+
+With `renameChat`, `POST /v1/projects/{projectId}/conversations/{conversationId}/rename` accepts `{"title":"Working notes"}` and returns `{id,title}`. The pairing must have access to the project and the conversation must belong to it. ResOS trims surrounding whitespace and rejects a blank title, line breaks, control characters, and titles over 120 UTF-16 code units. The persisted title survives the first message and is reflected in chat lists and discussion links.
+
 ## First integration check
 
 1. Start the bridge against a disposable project and run the existing demo runtime. Confirm the iPad can read a conversation and post a text question.
@@ -60,7 +64,8 @@ existing bearer token. The [live fixture](BoardGPT/BridgeLiveFixture.json) shows
 Run activity extends the existing `steps`, `summary`, and `usage` fields
 with `items` (command or file-change records), `plan`, and `diff`. Entries
 are plain text. Render text as data. `turnId` is the opaque steering
-precondition. Test `canSteer` before enabling the control. The optional
+precondition. The optional `questionId` on snapshot runs identifies the
+originating user message. Test `canSteer` before enabling the control. The optional
 `steering` array lists acknowledged messages with their request IDs and
 `queueNext` records the submitted follow-up intent. ResOS persists them.
 Queues survive a client disconnect; a host restart applies the existing

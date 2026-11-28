@@ -296,6 +296,7 @@ function isConversation(value: unknown): value is Conversation {
     typeof value.id === 'string' &&
     typeof value.projectId === 'string' &&
     typeof value.title === 'string' &&
+    (value.customTitle === undefined || value.customTitle === true) &&
     (value.source === undefined ||
       (isRecord(value.source) &&
         isPassage(value.source) &&

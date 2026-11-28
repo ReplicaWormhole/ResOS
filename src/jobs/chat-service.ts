@@ -243,6 +243,24 @@ export class ChatService {
     return result.chat;
   }
 
+  async rename(
+    projectId: string,
+    chatId: string,
+    title: string,
+  ): Promise<Conversation | undefined> {
+    const chat = await this.notebook.change((chats) => {
+      const existing = chats.find(
+        ({ id, projectId: owner }) => id === chatId && owner === projectId,
+      );
+      if (!existing) return;
+      existing.title = title;
+      existing.customTitle = true;
+      return existing;
+    });
+    if (chat) this.notifyChanged(projectId);
+    return chat;
+  }
+
   async createFileChat(
     projectId: string,
     source: unknown,
@@ -665,7 +683,7 @@ export class ChatService {
         throw new Error(
           'The input changed after the preview. Review the refreshed context and send again.',
         );
-      if (!chat.turns.length && !chat.source)
+      if (!chat.turns.length && !chat.source && !chat.customTitle)
         chat.title = question.trim().split(/\s+/).join(' ').slice(0, 60);
       if (image && imageId) await this.notebook.saveImage(imageId, image);
       chat.turns.push({
