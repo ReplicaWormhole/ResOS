@@ -26,6 +26,11 @@ network access and escalation disabled. The default app-data notebook
 persists request and discussion
 deduplication across restart.
 
+`GET /v1/recent-answers` returns up to 50 dated, completed replies, newest
+first, from projects allowed by the current pairing. It returns preview text
+and IDs for opening the original reply. The route reads stored notebook data
+with no runtime invocation. Older bridges return 404.
+
 When `/v1/capabilities` includes `images`, a run request may include one
 `imageJPEG` string containing base64 for a JPEG up to 2 MiB. ResOS stores the
 sent bytes in `chat-images/`, records `imageId` on the originating message, and

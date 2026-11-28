@@ -636,6 +636,7 @@ export class BridgeServer {
             'runEvents',
             'runContext',
             'chatTree',
+            'recentAnswers',
             'createChat',
             'projectFiles',
             'projectPDFs',
@@ -757,6 +758,60 @@ export class BridgeServer {
       const projects = (await this.options.projects()).filter((project) =>
         projectIds.has(project.id),
       );
+      if (
+        request.method === 'GET' &&
+        parts.length === 2 &&
+        parts[0] === 'v1' &&
+        parts[1] === 'recent-answers'
+      ) {
+        const answers = [];
+        for (const project of projects) {
+          const conversations = await this.options.chats.list(project.id);
+          for (const conversation of conversations) {
+            for (const turn of conversation.turns) {
+              for (const job of turn.jobs) {
+                if (job.status !== 'complete') continue;
+                const revisions = job.revisions;
+                const text = revisions?.at(-1)?.text ?? job.answer;
+                if (!text.trim()) continue;
+                const finishedAt =
+                  Date.parse(
+                    job.finishedAt ??
+                      revisions?.[0]?.createdAt ??
+                      job.startedAt ??
+                      job.submittedAt ??
+                      '',
+                  ) / 1000;
+                if (!Number.isFinite(finishedAt)) continue;
+                answers.push({
+                  projectId: project.id,
+                  projectName: project.name,
+                  conversationId: conversation.id,
+                  conversationTitle: conversation.title,
+                  messageId: job.id,
+                  finishedAt,
+                  text,
+                });
+              }
+            }
+          }
+        }
+        answers.sort((a, b) => b.finishedAt - a.finishedAt);
+        send(
+          response,
+          200,
+          answers.slice(0, 50).map(({ text, ...answer }) => ({
+            ...answer,
+            preview: text
+              .trimStart()
+              .slice(0, 240)
+              .replace(/[\uD800-\uDBFF]$/, '')
+              .replace(/\s+/g, ' ')
+              .trimEnd(),
+          })),
+        );
+        return;
+      }
       if (
         request.method === 'GET' &&
         parts.length === 2 &&

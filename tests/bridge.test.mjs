@@ -32,6 +32,58 @@ async function waitFor(check) {
   assert.fail('Timed out waiting for the demo response.');
 }
 
+test('Recent answers are bounded, ordered across projects, and restricted to the token scope', async (t) => {
+  const projects = ['alpha', 'beta', 'private'].map((id) => ({ id, name: id }));
+  const deniedReads = [];
+  const job = (id, time, status = 'complete') => ({
+    id,
+    status,
+    answer: id + '\n' + 'a'.repeat(300),
+    finishedAt: new Date(time * 1000).toISOString(),
+  });
+  const bridge = new BridgeServer({
+    token: {
+      value: 'fixture',
+      projectIds: async () => new Set(['alpha', 'beta']),
+    },
+    projects: async () => projects,
+    chats: {
+      async list(id) {
+        if (id === 'private') deniedReads.push(id);
+        const jobs =
+          id === 'alpha'
+            ? Array.from({ length: 55 }, (_, i) => job('alpha-' + i, i))
+            : [
+                job('beta-new', 100),
+                job('beta-failed', 120, 'failed'),
+                { ...job('undated', 200), finishedAt: undefined },
+              ];
+        return [{ id: 'chat-' + id, title: 'Discussion', turns: [{ jobs }] }];
+      },
+    },
+    runtime: 'demo',
+  });
+  const { port } = await bridge.listen(0);
+  t.after(() => bridge.close());
+  const url = `http://127.0.0.1:${port}/v1/recent-answers`;
+  const headers = { authorization: 'Bearer fixture' };
+  assert.equal((await fetch(url)).status, 401);
+  assert.equal((await fetch(url + '/invalid', { headers })).status, 404);
+  const response = await fetch(url, { headers });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const answers = await response.json();
+  assert.equal(answers.length, 50);
+  assert.deepEqual(
+    answers.slice(0, 2).map(({ messageId }) => messageId),
+    ['beta-new', 'alpha-54'],
+  );
+  assert.equal(answers[0].finishedAt, 100);
+  assert.equal(answers[0].preview.length, 240);
+  assert.ok(answers[0].preview.startsWith('beta-new '));
+  assert.deepEqual(deniedReads, []);
+});
+
 test('Bridge stores a screenshot, scopes reads, and gives the runtime the saved bytes', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'resos-image-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -627,6 +679,7 @@ test('Bridge discussions preserve UTF-8 anchors, revisions, nesting, and demo As
       'runEvents',
       'runContext',
       'chatTree',
+      'recentAnswers',
       'createChat',
       'projectFiles',
       'projectPDFs',
