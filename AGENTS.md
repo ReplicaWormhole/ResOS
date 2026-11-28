@@ -15,11 +15,21 @@ The legacy app is recorded in [the prototype reference](docs/LEGACY.md).
 - Build the Linux package with `npm run package:linux`.
 - Run the desktop checks as described in the [README](README.md).
 
+## Feature documentation
+
+- Before implementing any feature, update the [spec](docs/SPEC.md) with the
+  intended behavior and acceptance checks. Update the [roadmap](docs/ROADMAP.md)
+  or the applicable milestone plan, and revise other affected documentation,
+  including the [README](README.md) when user-facing instructions change.
+- After implementation, run the documented acceptance checks and compare the
+  spec, plan, and affected documentation against the implemented behavior.
+  Resolve discrepancies and record which checks passed or remain unverified
+  before marking the feature complete.
+
 ## Coding and verification
 
-- Work in one milestone at a time. Name its requirement IDs and record which
-  acceptance checks passed. Update the owning documentation when behavior
-  or supported platforms change.
+- Work in one milestone at a time and name its requirement IDs. Update the
+  owning documentation when behavior or supported platforms change.
 - Keep workspace access, storage, and process control in main-process code
   behind the validated preload boundary. Keep the renderer sandboxed.
 - Keep project IDs stable across schema changes. Preserve message revisions
