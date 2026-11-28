@@ -6,6 +6,7 @@ export interface ContextEntry {
   answer?: string;
   questionRevisionId?: string;
   answerRevisionId?: string;
+  steering?: string[];
   questionAuthor?: MessageRevision['author'];
   answerAuthor?: MessageRevision['author'];
   passage?: Passage;
@@ -38,6 +39,8 @@ export interface ContextPreview extends PreparedInput {
 
 export interface ContextOptions {
   lookupEnabled: boolean;
+  skillIds?: string[];
+  queueNext?: boolean;
   previewId?: string;
   settings?: RunSettings;
 }
@@ -99,7 +102,56 @@ export interface RunUsage {
   reasoning: number;
 }
 
+export interface IntegrationInventory {
+  signIn: 'signedIn' | 'required' | 'unknown';
+  groups: {
+    kind: 'Apps' | 'MCP servers' | 'Plugins';
+    verified: boolean;
+    entries: {
+      name: string;
+      configured: boolean;
+      usable: boolean;
+      signInRequired?: boolean;
+    }[];
+  }[];
+}
+
+export interface ProjectSkill {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+}
+
+export interface RunQuestion {
+  id: string;
+  header: string;
+  question: string;
+  secret: boolean;
+  allowOther: boolean;
+  options: { label: string; description: string }[];
+}
+
+export interface QuestionRequest {
+  id: string;
+  jobId: string;
+  chatId: string;
+  questions: RunQuestion[];
+}
+
+export interface ActivityItem {
+  id: string;
+  kind: 'command' | 'files';
+  title: string;
+  status: string;
+  output?: string;
+  exitCode?: number;
+}
+
 export interface RunActivity {
+  items?: ActivityItem[];
+  plan?: { step: string; status: string }[];
+  diff?: string;
   steps?: string[];
   summary?: string;
   usage?: RunUsage;
@@ -111,11 +163,15 @@ export interface ChatJob extends MessageHistory {
   status: 'queued' | 'running' | 'complete' | 'interrupted' | 'failed';
   answer: string;
   activity?: RunActivity;
+  skillIds?: string[];
+  queueNext?: boolean;
+  steering?: { id: string; text: string; skillIds: string[] }[];
   context?: ContextEntry[];
   input?: PreparedInput;
   settings?: RunSettings;
   effectiveSettings?: EffectiveRunSettings;
   submittedAt?: string;
+  submittedText?: string;
   lookups?: NotebookLookup[];
   runtime?: Harness;
   requestId?: string;
@@ -147,6 +203,24 @@ export interface Conversation {
 }
 
 export interface ChatApi {
+  integrationInventory(projectId: string): Promise<IntegrationInventory>;
+  listSkills(projectId: string): Promise<ProjectSkill[]>;
+  steerChat(
+    projectId: string,
+    chatId: string,
+    jobId: string,
+    turnId: string,
+    requestId: string,
+    text: string,
+    skillIds: string[],
+  ): Promise<'accepted' | 'ended'>;
+  listQuestions(projectId: string): Promise<QuestionRequest[]>;
+  answerQuestions(
+    projectId: string,
+    chatId: string,
+    requestId: string,
+    answers: Record<string, string> | null,
+  ): Promise<void>;
   listChats(projectId: string): Promise<Conversation[]>;
   readChatImage(
     projectId: string,

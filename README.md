@@ -202,3 +202,15 @@ for installation, verification, troubleshooting, and backup and restore.
 - [Milestone verification](docs/VERIFICATION.md)
 - [Legacy prototype reference](docs/LEGACY.md)
 - [Repository working agreements](AGENTS.md)
+
+### Live Codex controls
+
+Type a dollar sign and a skill name in the composer to search the selected
+project's Linux skill catalog. Open the activity row above the composer to
+see the plan, command output and exit status, file changes, and token usage
+when Codex sends them. Finished runs keep their activity in the chat.
+
+Use **Steer now** to add instructions to the active turn. Use **Queue for
+next turn** to send a separate follow-up after the active work. If the
+expected turn has already ended, the composer keeps your steering draft.
+Answer questions and review approvals in the chat that originated them.

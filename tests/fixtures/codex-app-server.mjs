@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
@@ -30,6 +32,9 @@ const fixtureModel = (
   isDefault,
   inputModalities: ['text'],
 });
+function notify(method, params) {
+  send({ method, params: { threadId, turnId, ...params } });
+}
 function completed(status) {
   send({
     method: 'turn/completed',
@@ -46,6 +51,89 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case 'initialized':
       assert.equal(stage++, 1);
+      break;
+    case 'account/read':
+      send({ id, result: { account: { type: 'chatgpt' } } });
+      break;
+    case 'app/installed':
+      assert.equal(params.forceRefresh, false);
+      assert.ok(flags.includes('features.apps=false'));
+      send({
+        id,
+        result: {
+          apps: [
+            {
+              id: 'app-fixture',
+              runtimeName: 'Fixture app',
+              enabled: false,
+              callable: false,
+            },
+          ],
+        },
+      });
+      break;
+    case 'plugin/installed':
+      assert.ok(flags.includes('features.plugins=false'));
+      send({
+        id,
+        result: {
+          marketplaces: [
+            {
+              plugins: [
+                {
+                  id: 'plugin-fixture',
+                  name: 'Fixture plugin',
+                  installed: true,
+                },
+              ],
+            },
+          ],
+        },
+      });
+      break;
+    case 'mcpServerStatus/list':
+      assert.ok(flags.includes('mcp_servers.fixture.enabled=false'));
+      send({
+        id,
+        result: {
+          data: [{ name: 'fixture', authStatus: 'notLoggedIn' }],
+          nextCursor: null,
+        },
+      });
+      break;
+    case 'skills/list':
+      assert.deepEqual(params.cwds, [process.cwd()]);
+      send({
+        id,
+        result: {
+          data: [
+            {
+              cwd: process.cwd(),
+              skills: [
+                {
+                  name: 'fixture-skill',
+                  description: 'Run the fixture check',
+                  enabled: true,
+                  path: join(
+                    process.cwd(),
+                    '.agents/skills/fixture-skill/SKILL.md',
+                  ),
+                },
+                {
+                  name: 'disabled-skill',
+                  description: 'Disabled for test',
+                  enabled: false,
+                  path: join(
+                    process.cwd(),
+                    '.agents/skills/disabled-skill/SKILL.md',
+                  ),
+                },
+              ],
+              errors: [],
+            },
+          ],
+        },
+      });
       break;
     case 'model/list':
       assert.equal(params.includeHidden, false);
@@ -142,7 +230,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       assert.equal(params.approvalsReviewer, 'user');
       assert.equal(params.cwd, process.cwd());
-      if (lookupEnabled) {
+      if (params.dynamicTools) {
+        assert.equal(lookupEnabled, true);
         assert.equal(params.dynamicTools[0].name, 'resos_search_notebook');
         assert.equal(params.dynamicTools[0].type, 'function');
       } else assert.equal(params.dynamicTools, undefined);
@@ -240,7 +329,103 @@ for await (const line of createInterface({ input: process.stdin })) {
           },
         });
       }
-      if (action.includes('review')) {
+      if (
+        action.endsWith('live-controls') ||
+        action.endsWith('steering-race')
+      ) {
+        assert.deepEqual(params.input[1], {
+          type: 'skill',
+          name: 'fixture-skill',
+          path: join(process.cwd(), '.agents/skills/fixture-skill/SKILL.md'),
+        });
+        assert.match(action, /^\$fixture-skill/);
+        notify('thread/tokenUsage/updated', {
+          tokenUsage: {
+            total: {
+              inputTokens: 100,
+              outputTokens: 20,
+              reasoningOutputTokens: 5,
+            },
+          },
+        });
+        notify('item/reasoning/summaryTextDelta', {
+          delta: 'Checking fixture output.\n',
+        });
+        notify('turn/plan/updated', {
+          plan: [{ step: 'Check fixture', status: 'inProgress' }],
+        });
+        notify('item/started', {
+          item: {
+            id: 'cmd',
+            type: 'commandExecution',
+            command: 'printf fixture',
+            status: 'inProgress',
+          },
+        });
+        notify('item/commandExecution/outputDelta', {
+          itemId: 'cmd',
+          delta: 'live-output\nAPI_',
+        });
+        notify('item/commandExecution/outputDelta', {
+          itemId: 'cmd',
+          delta: 'TOKEN=my-private-fixture-value\n',
+        });
+        if (!ask)
+          writeFileSync(
+            join(process.cwd(), 'activity-fixture.txt'),
+            'fixture\n',
+          );
+        notify('item/started', {
+          item: {
+            id: 'files',
+            type: 'fileChange',
+            status: 'inProgress',
+            changes: [{ path: 'activity-fixture.txt', diff: '+fixture' }],
+          },
+        });
+        notify('turn/diff/updated', {
+          diff: '+++ b/activity-fixture.txt\n+fixture',
+        });
+        if (action.endsWith('live-controls')) {
+          send({
+            id: 'question',
+            method: 'item/tool/requestUserInput',
+            params: {
+              threadId,
+              turnId,
+              questions: [
+                {
+                  id: 'color',
+                  header: 'Color',
+                  question: 'Which color?',
+                  isOther: false,
+                  isSecret: false,
+                  options: [{ label: 'Blue', description: 'Use blue' }],
+                },
+              ],
+            },
+          });
+          send({
+            id: 'approval-decline',
+            method: 'item/commandExecution/requestApproval',
+            params: {
+              threadId,
+              turnId,
+              command: 'check external directory',
+              cwd: process.cwd(),
+            },
+          });
+        }
+      } else if (action.endsWith('queued follow-up')) {
+        assert.match(action, /steered in place/);
+        assert.match(action, /assistant after steering/);
+        notify('item/agentMessage/delta', {
+          itemId: 'message',
+          delta: 'finished follow-up',
+        });
+        completed('completed');
+      }
+      if (action.endsWith('\n\nreview')) {
         const [notice, data, label, question] = action.split('\n\n');
         assert.match(notice, /reference data/);
         assert.equal(label, 'Current user message:');
@@ -269,12 +454,49 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       break;
     }
+    case 'turn/steer':
+      assert.equal(params.threadId, threadId);
+      assert.equal(params.expectedTurnId, turnId);
+      assert.ok(params.clientUserMessageId);
+      if (action.endsWith('steering-race')) {
+        completed('completed');
+        send({ id, error: { code: -32600, message: 'No active turn' } });
+      } else {
+        assert.equal(params.input[0].text, 'steered in place');
+        send({ id, result: { turnId } });
+        notify('item/completed', {
+          item: {
+            id: 'cmd',
+            type: 'commandExecution',
+            command: 'printf fixture',
+            status: 'completed',
+            exitCode: 0,
+            aggregatedOutput:
+              'live-output\nAPI_TOKEN=my-private-fixture-value\n',
+          },
+        });
+        notify('item/agentMessage/delta', {
+          itemId: 'message',
+          delta: 'assistant after steering',
+        });
+        completed('completed');
+      }
+      break;
     case 'turn/interrupt':
       assert.deepEqual(params, { threadId, turnId });
       send({ id, result: {} });
       completed('interrupted');
       break;
     default:
+      if (id === 'approval-decline') {
+        assert.equal(result.decision, 'decline');
+        break;
+      }
+      if (id === 'question') {
+        assert.deepEqual(result.answers, { color: { answers: ['Blue'] } });
+        notify('serverRequest/resolved', { requestId: id });
+        break;
+      }
       if (id === 'foreign-lookup' || id === 'other-turn-lookup') {
         assert.equal(result.success, false);
         break;

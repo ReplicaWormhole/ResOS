@@ -17,6 +17,9 @@ export function contextBefore(
         conversationId: chat.id,
         turnId: turn.id,
         question: question.text,
+        ...(job?.steering?.length
+          ? { steering: job.steering.map(({ text }) => text) }
+          : {}),
         questionAuthor: question.author,
         ...(turn.excerpts?.length ? { excerpts: turn.excerpts } : {}),
         ...(turn.passages?.length ? { passages: turn.passages } : {}),

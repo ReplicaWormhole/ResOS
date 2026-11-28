@@ -106,3 +106,12 @@ for prototype import scope.
 
 [Electron process model]: https://www.electronjs.org/docs/latest/tutorial/process-model
 [Electron security guidance]: https://www.electronjs.org/docs/latest/tutorial/security
+
+## Live Codex controls
+
+| ID | Required behavior | Acceptance check |
+| --- | --- | --- |
+| JOB-03 | Discover skills for the selected project. Show availability and send enabled selections as explicit Codex input. Keep integration inventory read-only and scoped integrations disabled. | In a temporary project, select a skill by typing its name after a dollar sign. Verify the Linux-resolved skill input and check the integration inventory. |
+| JOB-04 | Display bounded live plan, command output and status, file changes, progress summaries and token usage in the originating chat. Preserve the activity with the run and redact recognized credentials. | Watch a command and file change during a run. Finish or reconnect and inspect the retained record. Verify that a split credential in streamed output is redacted. |
+| JOB-05 | Support explicit steering of the active turn and a separate durable follow-up queue. Keep the draft when the expected turn ends first. Route questions and approvals to the originating chat under the server's run permissions. | Steer, queue, and reproduce a completion-before-acknowledgment race. Verify the queue uses the prior result and that bad or expired responses are rejected. |
+| BRIDGE-02 | Advertise live controls as optional BoardGPT capabilities. ResOS owns the run, validates client input and permissions, and supplies state after reconnect. | Reconnect a capable client mid-run and compare its activity, queue, and pending requests with ResOS. Exercise the existing wire contract without opting in. Repeat on a paired iPad when available. |

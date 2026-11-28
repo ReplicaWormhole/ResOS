@@ -184,6 +184,38 @@ function registerDesktopHandlers(
   ipcMain.handle('chats:harness-catalog', async (event, id) =>
     chats.harnessCatalog((await availableProject(event, id)).root),
   );
+  ipcMain.handle('chats:integrations', async (event, id) =>
+    chats.integrationInventory(await availableProject(event, id)),
+  );
+  ipcMain.handle('chats:skills', async (event, id) =>
+    chats.listSkills(await availableProject(event, id)),
+  );
+  ipcMain.handle(
+    'chats:steer',
+    async (event, id, chatId, jobId, turnId, requestId, text, skills) =>
+      chats.steer(
+        (await availableProject(event, id)).id,
+        chatId,
+        jobId,
+        turnId,
+        requestId,
+        text,
+        skills,
+      ),
+  );
+  ipcMain.handle('chats:questions', async (event, id) =>
+    chats.listQuestions((await projectFor(event, id)).id),
+  );
+  ipcMain.handle(
+    'chats:answer',
+    async (event, id, chatId, requestId, answers) =>
+      chats.answerQuestions(
+        (await projectFor(event, id)).id,
+        chatId,
+        requestId,
+        answers,
+      ),
+  );
   ipcMain.handle('chats:lookup-supported', (event) => {
     requireAppFrame(event);
     return chats.supportsNotebookLookup();
@@ -371,6 +403,7 @@ async function openWindow(): Promise<void> {
       await writeFile(tokenPath, `${token}\n`, { mode: 0o600 });
     }
     await chmod(tokenPath, 0o600);
+    codex.protectActivityValue(token);
     const configuredShare = process.env.RESOS_BRIDGE_REPO_ROOT;
     const repoRoot =
       configuredShare && isAbsolute(configuredShare)

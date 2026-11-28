@@ -5,11 +5,14 @@ import type {
   RuntimeControls,
 } from '../chat-runtime.js';
 import { formatInitialInput } from '../../notebook/prepare-context.js';
-import type { HarnessModel } from '../../shared/notebook-api.js';
+import type { HarnessModel, RunQuestion } from '../../shared/notebook-api.js';
 import {
   validSettingId,
   validateModelSelection,
 } from '../../shared/run-settings.js';
+import { readIntegrations } from './integrations.js';
+import { CodexActivity, redactActivity } from './activity.js';
+import { skillCatalog, skillInputs } from './skill-catalog.js';
 import { codexModels } from './model-catalog.js';
 import { object, StdioRpc } from './stdio-rpc.js';
 
@@ -52,6 +55,11 @@ const scopedOverrides = disabledFeatures.map(
 export class CodexRuntime implements ChatRuntime {
   readonly supportsNotebookLookup = true;
   private readonly clients = new Set<StdioRpc>();
+  private readonly protectedValues = new Set<string>();
+
+  protectActivityValue(value: string): void {
+    if (value) this.protectedValues.add(value);
+  }
 
   constructor(
     private readonly executable: string,
@@ -110,11 +118,53 @@ export class CodexRuntime implements ChatRuntime {
     }
   }
 
+  async listSkills(cwd: string) {
+    const client = await this.scopedClient(cwd, {
+      settings: { harness: 'codex', mode: 'agent', projectWriteOnly: true },
+      signal: new AbortController().signal,
+      approve: async () => false,
+    });
+    try {
+      return Array.from(
+        (await skillCatalog(client, cwd)).values(),
+        ({ id, name, description, enabled }) => ({
+          id,
+          name,
+          description,
+          enabled,
+        }),
+      );
+    } finally {
+      this.disconnect(client);
+    }
+  }
+
+  async integrationInventory(cwd: string) {
+    let initialConfig: Record<string, unknown> = {};
+    const client = await this.scopedClient(
+      cwd,
+      {
+        settings: { harness: 'codex', mode: 'agent', projectWriteOnly: true },
+        signal: new AbortController().signal,
+        approve: async () => false,
+      },
+      (config) => {
+        initialConfig = config;
+      },
+    );
+    try {
+      return await readIntegrations(client, cwd, initialConfig);
+    } finally {
+      this.disconnect(client);
+    }
+  }
+
   private async scopedClient(
     cwd: string,
     controls: RuntimeControls,
+    observeConfig?: (config: Record<string, unknown>) => void,
   ): Promise<StdioRpc> {
-    const experimental = !!controls.lookupNotebook;
+    const experimental = !!(controls.lookupNotebook || controls.ask);
     const open = (overrides: readonly string[]) =>
       this.connect(cwd, overrides, experimental, controls.signal);
     if (!controls.settings) return open([]);
@@ -134,6 +184,7 @@ export class CodexRuntime implements ChatRuntime {
           .filter(([, value]) => object(value).enabled !== false)
           .map(([name]) => name);
       let config = await read();
+      observeConfig?.(config);
       const servers = enabledMcp(config);
       if (servers.length) {
         if (servers.some((name) => !/^[A-Za-z0-9_-]+$/.test(name)))
@@ -184,6 +235,13 @@ export class CodexRuntime implements ChatRuntime {
     let turnId: string | undefined;
     let stopTimer: ReturnType<typeof setTimeout> | undefined;
     let closed = false;
+    let completedTurn: string | undefined;
+    let steering: Promise<unknown> | undefined;
+    const secrets = new Set(this.protectedValues);
+    const redact = (text: string, limit: number) =>
+      redactActivity(text, limit, secrets);
+    const activity = new CodexActivity(controls.report, redact);
+    let summary = '';
     const output = new Map<string, string>();
     const fileChanges = new Map<string, string>();
     const requests = new Map<string | number, AbortController>();
@@ -206,14 +264,30 @@ export class CodexRuntime implements ChatRuntime {
       'notification',
       (method: string, params: Record<string, unknown>) => {
         if (!threadId || params.threadId !== threadId) return;
-        if (method === 'item/started') {
+        if (
+          method === 'turn/completed' &&
+          object(params.turn).id === turnId &&
+          turnId
+        ) {
+          completedTurn = turnId;
+          for (const pending of requests.values()) pending.abort();
+        }
+        if (method === 'item/started' && turnId && params.turnId === turnId) {
           const item = object(params.item);
           if (
             item.type === 'fileChange' &&
             typeof item.id === 'string' &&
             Array.isArray(item.changes)
           ) {
-            fileChanges.set(item.id, JSON.stringify(item.changes, null, 2));
+            fileChanges.set(
+              item.id,
+              redact(
+                JSON.stringify(item.changes.slice(0, 16), null, 2),
+                12_000,
+              ),
+            );
+            if (fileChanges.size > 24)
+              fileChanges.delete(fileChanges.keys().next().value!);
           }
         }
         if (
@@ -237,6 +311,61 @@ export class CodexRuntime implements ChatRuntime {
         method: string,
         params: Record<string, unknown>,
       ) => {
+        if (method === 'item/tool/requestUserInput') {
+          if (requests.has(id)) return;
+          const questions = readQuestions(params.questions, redact);
+          const askUser = controls.ask;
+          if (
+            !askUser ||
+            !questions ||
+            params.threadId !== threadId ||
+            !threadId ||
+            params.turnId !== turnId ||
+            !turnId ||
+            completedTurn === turnId ||
+            controls.signal.aborted
+          ) {
+            client.respond(id, { answers: {} });
+            return;
+          }
+          const expires = new AbortController();
+          requests.set(id, expires);
+          const timeout = params.autoResolutionMs;
+          const timer =
+            typeof timeout === 'number' &&
+            Number.isSafeInteger(timeout) &&
+            timeout > 0
+              ? setTimeout(
+                  () => {
+                    if (closed || expires.signal.aborted || !requests.has(id))
+                      return;
+                    client.respond(id, { answers: {} });
+                    expires.abort();
+                  },
+                  Math.min(timeout, 2_147_483_647),
+                )
+              : undefined;
+          void askUser(questions, expires.signal)
+            .catch(() => null)
+            .then((answers) => {
+              requests.delete(id);
+              clearTimeout(timer);
+              if (closed || expires.signal.aborted) return;
+              for (const question of questions) {
+                const answer = answers?.[question.id];
+                if (question.secret && answer) secrets.add(answer);
+              }
+              client.respond(id, {
+                answers: Object.fromEntries(
+                  Object.entries(answers ?? {}).map(([key, answer]) => [
+                    key,
+                    { answers: [answer] },
+                  ]),
+                ),
+              });
+            });
+          return;
+        }
         if (method === 'item/tool/call') {
           const lookup = controls.lookupNotebook;
           const { query } = object(params.arguments);
@@ -279,7 +408,9 @@ export class CodexRuntime implements ChatRuntime {
           params.threadId === threadId &&
           !!threadId &&
           typeof params.turnId === 'string' &&
-          (!turnId || params.turnId === turnId);
+          !!turnId &&
+          params.turnId === turnId &&
+          completedTurn !== turnId;
         const permissions = Object.fromEntries(
           Object.entries(object(params.permissions)).filter(
             ([, value]) => value != null,
@@ -307,13 +438,16 @@ export class CodexRuntime implements ChatRuntime {
           .filter(Boolean)
           .join('\n');
         // Only expose approval when a concrete action or scope is available for review.
-        const reviewable = !!(
-          params.command ||
-          params.networkApprovalContext ||
-          params.permissions ||
-          params.grantRoot ||
-          changes
-        );
+        const reviewable =
+          (typeof params.command === 'string' && !!params.command.trim()) ||
+          (method === 'item/commandExecution/requestApproval' &&
+            typeof object(params.networkApprovalContext).host === 'string') ||
+          (method === 'item/permissions/requestApproval' &&
+            Object.keys(permissions).length > 0) ||
+          (method === 'item/fileChange/requestApproval' &&
+            ((typeof params.grantRoot === 'string' && !!params.grantRoot) ||
+              !!changes));
+        if (requests.has(id)) return;
         const expires = new AbortController();
         requests.set(id, expires);
         const decide =
@@ -321,7 +455,10 @@ export class CodexRuntime implements ChatRuntime {
           scope &&
           reviewable &&
           !controls.signal.aborted
-            ? controls.approve({ kind, detail }, expires.signal)
+            ? controls.approve(
+                { kind, detail: redact(detail, 12_000) },
+                expires.signal,
+              )
             : Promise.resolve(false);
         void decide
           .catch(() => false)
@@ -385,6 +522,14 @@ export class CodexRuntime implements ChatRuntime {
         throw new Error(
           'Codex did not confirm the requested model or reasoning effort. Refresh the catalog and start a new run.',
         );
+      const skills = request.skillIds?.length
+        ? skillInputs(await skillCatalog(client, request.cwd), request.skillIds)
+        : [];
+      const submittedText = skillText(
+        controls.initialInput ??
+          formatInitialInput(request, !!controls.lookupNotebook),
+        skills,
+      );
       const turn = await client.call('turn/start', {
         threadId,
         cwd: request.cwd,
@@ -404,11 +549,10 @@ export class CodexRuntime implements ChatRuntime {
         input: [
           {
             type: 'text',
-            text:
-              controls.initialInput ??
-              formatInitialInput(request, !!controls.lookupNotebook),
+            text: submittedText,
             text_elements: [],
           },
+          ...skills,
           ...(request.imagePath
             ? [{ type: 'localImage', path: request.imagePath }]
             : []),
@@ -418,10 +562,71 @@ export class CodexRuntime implements ChatRuntime {
       if (typeof startedTurnId !== 'string')
         throw new Error('Codex did not return a turn ID.');
       turnId = startedTurnId;
+      controls.steering?.(async (expectedTurnId, id, text, ids) => {
+        if (
+          closed ||
+          completedTurn === startedTurnId ||
+          controls.signal.aborted ||
+          expectedTurnId !== startedTurnId
+        )
+          return 'ended';
+        if (steering)
+          throw new Error('A steering message is awaiting acknowledgment.');
+        const send = async () => {
+          const selected = ids.length
+            ? skillInputs(await skillCatalog(client, request.cwd), ids)
+            : [];
+          if (
+            closed ||
+            completedTurn === startedTurnId ||
+            controls.signal.aborted
+          )
+            return 'ended' as const;
+          try {
+            const result = await client.call('turn/steer', {
+              threadId,
+              expectedTurnId,
+              clientUserMessageId: id,
+              input: [
+                {
+                  type: 'text',
+                  text: skillText(text, selected),
+                  text_elements: [],
+                },
+                ...selected,
+              ],
+            });
+            if (result.turnId !== startedTurnId)
+              throw new Error('Codex did not confirm steering for this turn.');
+            return 'accepted' as const;
+          } catch (error) {
+            if (
+              completedTurn === startedTurnId ||
+              (error instanceof Error &&
+                /no active turn|turn id mismatch|turn id.*does not match|no turn.*in progress/i.test(
+                  error.message,
+                ))
+            )
+              return 'ended' as const;
+            throw new Error(
+              'Codex did not acknowledge steering. Your draft was kept.',
+              { cause: error },
+            );
+          }
+        };
+        const pending = send();
+        steering = pending;
+        try {
+          return await pending;
+        } finally {
+          if (steering === pending) steering = undefined;
+        }
+      });
       await controls.identify?.(
         threadId,
         turnId,
         effective.model || effective.effort ? effective : undefined,
+        skills.length ? submittedText : undefined,
       );
       for await (const [method, raw] of notifications) {
         const params = object(raw);
@@ -429,14 +634,22 @@ export class CodexRuntime implements ChatRuntime {
         if (method === 'turn/completed') {
           const completed = object(params.turn);
           if (completed.id !== turnId) continue;
+          if (summary)
+            await controls.report?.({ summary: redact(summary, 8_000) });
           if (completed.status === 'completed') return;
           if (completed.status === 'interrupted')
             throw new DOMException('Response interrupted.', 'AbortError');
           throw new Error(
-            String(object(completed.error).message ?? 'The Codex turn failed.'),
+            redact(
+              String(
+                object(completed.error).message ?? 'The Codex turn failed.',
+              ),
+              2_000,
+            ),
           );
         }
         if (params.turnId !== turnId) continue;
+        await activity.consume(method, params);
         const item = object(params.item);
         if (method === 'thread/tokenUsage/updated') {
           const usage = object(object(params.tokenUsage).total);
@@ -459,15 +672,21 @@ export class CodexRuntime implements ChatRuntime {
           method === 'item/reasoning/summaryTextDelta' &&
           typeof params.delta === 'string'
         ) {
-          await controls.report?.({ summaryDelta: params.delta });
+          summary = (summary + params.delta).slice(0, 9_000);
+          const complete = summary.slice(0, summary.lastIndexOf('\n') + 1);
+          if (complete)
+            await controls.report?.({ summary: redact(complete, 8_000) });
         }
         if (
           method === 'item/reasoning/summaryPartAdded' &&
           typeof params.summaryIndex === 'number' &&
           params.summaryIndex > 0
         ) {
-          await controls.report?.({ summaryDelta: '\n\n' });
+          summary = (summary + '\n\n').slice(0, 9_000);
+          await controls.report?.({ summary: redact(summary, 8_000) });
         }
+        if (method === 'item/completed' && item.type === 'reasoning' && summary)
+          await controls.report?.({ summary: redact(summary, 8_000) });
         if (method === 'item/started' || method === 'item/completed') {
           const label = activityLabel(item.type);
           if (label) {
@@ -498,6 +717,7 @@ export class CodexRuntime implements ChatRuntime {
       }
     } finally {
       closed = true;
+      if (steering && completedTurn === turnId) await steering.catch(() => {});
       for (const pending of requests.values()) pending.abort();
       clearTimeout(stopTimer);
       controls.signal.removeEventListener('abort', stop);
@@ -529,4 +749,54 @@ function activityLabel(type: unknown): string | undefined {
     default:
       return undefined;
   }
+}
+
+function skillText(text: string, skills: readonly { name: string }[]): string {
+  return skills.length
+    ? skills.map(({ name }) => '$' + name).join(' ') + '\n\n' + text
+    : text;
+}
+
+function readQuestions(
+  raw: unknown,
+  redact: (text: string, limit: number) => string,
+): RunQuestion[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 10) return;
+  const questions: RunQuestion[] = [];
+  const ids = new Set<string>();
+  for (const entry of raw) {
+    const { id, header, question, isSecret, isOther, options } = object(entry);
+    if (
+      typeof id !== 'string' ||
+      !/^[\w.-]{1,128}$/.test(id) ||
+      ids.has(id) ||
+      typeof header !== 'string' ||
+      typeof question !== 'string' ||
+      (options != null && (!Array.isArray(options) || options.length > 20))
+    )
+      return;
+    ids.add(id);
+    const choices: RunQuestion['options'] = [];
+    for (const rawOption of (options as unknown[]) ?? []) {
+      const { label, description } = object(rawOption);
+      if (
+        typeof label !== 'string' ||
+        !label ||
+        label.length > 240 ||
+        typeof description !== 'string'
+      )
+        return;
+      if (redact(label, 240) !== label) return;
+      choices.push({ label, description: redact(description, 500) });
+    }
+    questions.push({
+      id,
+      header: redact(header, 240),
+      question: redact(question, 2_000),
+      secret: isSecret === true,
+      allowOther: isOther === true || choices.length === 0,
+      options: choices,
+    });
+  }
+  return questions;
 }

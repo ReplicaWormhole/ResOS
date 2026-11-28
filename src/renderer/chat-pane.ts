@@ -6,6 +6,8 @@ import {
 } from '../shared/message-history.js';
 import type {
   ApprovalRequest,
+  QuestionRequest,
+  ProjectSkill,
   ChatApi,
   ChatJob,
   ChatTurn,
@@ -23,6 +25,8 @@ import { harnessLabels } from '../shared/run-settings.js';
 import { renderRichText } from './rich-text.js';
 import { RunSettingsControl } from './run-settings-control.js';
 import type { SelectionActions } from './selection-toolbar.js';
+import { renderRunActivity } from './run-activity.js';
+import { SkillPicker } from './skill-picker.js';
 import { ContextMenu } from './context-menu.js';
 
 const noExcerpts: FileExcerpt[] = [];
@@ -39,6 +43,15 @@ export class ChatPane {
     document.querySelector<HTMLTextAreaElement>('#chat-input')!;
   private readonly sendButton =
     document.querySelector<HTMLButtonElement>('#chat-send')!;
+  private readonly steerButton =
+    document.querySelector<HTMLButtonElement>('#chat-steer')!;
+  private readonly liveActivity =
+    document.querySelector<HTMLDetailsElement>('#live-activity')!;
+  private readonly skills: SkillPicker;
+  private readonly notices = new Map<string, string>();
+  private questions: QuestionRequest[] = [];
+  private approvalSignature = '';
+  private codex = false;
   private readonly runSettings: RunSettingsControl;
   private readonly chatMenu: ContextMenu;
   private readonly previewButton =
@@ -113,6 +126,8 @@ export class ChatPane {
       passages: Passage[];
       lookupEnabled: boolean;
       settings: RunSettings;
+      skills: ProjectSkill[];
+      queueNext: boolean;
       id: string;
     }
   >();
@@ -134,11 +149,21 @@ export class ChatPane {
     this.chatMenu = new ContextMenu('#chat-menu', (error) =>
       this.showError(error),
     );
+    this.skills = new SkillPicker(api, this.input, () => {
+      if (this.current) this.drafts.set(this.current.id, this.input.value);
+      this.renderComposer();
+    });
+    document
+      .querySelector('#chat-integrations')!
+      .addEventListener('click', () => void this.showIntegrations());
+    this.steerButton.addEventListener('click', () => void this.steer());
     this.runSettings = new RunSettingsControl(api, () => this.renderComposer());
     window.setInterval(() => void this.refreshExcerptLinks(), 1500);
     void api
       .chatRuntime()
       .then((mode) => {
+        this.codex = mode === 'codex';
+        this.renderComposer();
         const banner = document.querySelector<HTMLElement>('#chat-runtime')!;
         banner.hidden = mode !== 'demo';
         banner.textContent =
@@ -202,7 +227,13 @@ export class ChatPane {
       this.renderComposer();
     });
     this.input.addEventListener('keydown', (event) => {
-      if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+      if (
+        event.defaultPrevented ||
+        event.key !== 'Enter' ||
+        event.shiftKey ||
+        event.isComposing
+      )
+        return;
       event.preventDefault();
       if (!event.repeat && !this.sendButton.disabled)
         this.input.form?.requestSubmit(this.sendButton);
@@ -408,6 +439,7 @@ export class ChatPane {
     this.request++;
     this.chats = [];
     this.approvals = [];
+    this.questions = [];
     this.fileNotes = [];
     this.showNotes(this.fileNotes);
     this.error.hidden = true;
@@ -424,6 +456,7 @@ export class ChatPane {
       this.available = false;
       this.chats = [];
       this.approvals = [];
+      this.questions = [];
       this.fileNotes = [];
       this.showNotes(this.fileNotes);
       this.search.value = '';
@@ -446,10 +479,11 @@ export class ChatPane {
   private async refresh(projectId: string): Promise<void> {
     const request = ++this.request;
     try {
-      const [chats, approvals, notes] = await Promise.all([
+      const [chats, approvals, notes, questions] = await Promise.all([
         this.api.listChats(projectId),
         this.api.listApprovals(projectId),
         this.api.listFileNotes(projectId),
+        this.api.listQuestions(projectId),
       ]);
       if (this.projectId !== projectId || request !== this.request) return;
       const previous = this.current?.id;
@@ -459,6 +493,7 @@ export class ChatPane {
       );
       this.chats = chats;
       this.approvals = approvals;
+      this.questions = questions;
       this.fileNotes = notes;
       if (!this.current) {
         const next = chats.find((chat) => !chat.source);
@@ -486,6 +521,8 @@ export class ChatPane {
     this.chatMenu.close();
     for (const id of ids) {
       this.drafts.delete(id);
+      this.skills.clear(id);
+      this.notices.delete(id);
       this.draftExcerpts.delete(id);
       this.draftPassages.delete(id);
       this.lookupDrafts.delete(id);
@@ -592,6 +629,17 @@ export class ChatPane {
       ({ button }) => button.isConnected,
     );
     this.renderApprovals();
+    const jobs = chat?.turns.flatMap(({ jobs }) => jobs) ?? [];
+    renderRunActivity(
+      this.liveActivity,
+      (this.codex ? this.runningJob() : undefined) ??
+        jobs.findLast(
+          ({ status, activity, steering }) =>
+            (this.codex && status === 'queued') ||
+            !!activity ||
+            !!steering?.length,
+        ),
+    );
     this.renderSearch();
     this.renderDraftExcerpts();
     void this.refreshExcerptLinks();
@@ -1037,7 +1085,7 @@ export class ChatPane {
       record.append(
         this.contextDetail(
           job.submittedAt ? 'Submitted input' : 'Prepared input',
-          job.input.initialText,
+          job.submittedText ?? job.input.initialText,
         ),
       );
       if (job.input.lookupEnabled)
@@ -1054,18 +1102,35 @@ export class ChatPane {
       record.append(legacy);
     }
     (answer.querySelector('.message-actions') ?? answer).append(record);
+    if (!live && (job.activity || job.steering?.length)) {
+      const activity = document.createElement('details');
+      activity.className = 'run-activity';
+      const body = document.createElement('div');
+      body.className = 'activity-details';
+      activity.append(document.createElement('summary'), body);
+      renderRunActivity(activity, job);
+      answer.append(activity);
+    }
     return answer;
   }
 
   private renderApprovals(): void {
     const id = this.projectId;
+    const approvals = this.approvals.filter(
+      ({ chatId }) => chatId === this.current?.id,
+    );
+    const questions = this.questions.filter(
+      ({ chatId }) => chatId === this.current?.id,
+    );
+    const signature = JSON.stringify([id, approvals, questions]);
+    if (signature === this.approvalSignature) return;
+    this.approvalSignature = signature;
     this.approvalPanel.replaceChildren();
     if (!id) return;
-    for (const request of this.approvals) {
-      const chat = this.chats.find((item) => item.id === request.chatId);
+    for (const request of approvals) {
       const approval = this.message(
         'Approval requested · ' + request.kind,
-        (chat ? 'Conversation: ' + chat.title + '\n' : '') + request.detail,
+        request.detail,
       );
       approval.append(
         this.action('Approve once', () =>
@@ -1076,6 +1141,63 @@ export class ChatPane {
         ),
       );
       this.approvalPanel.append(approval);
+    }
+    for (const request of questions) {
+      const panel = this.message('Codex has a question', '');
+      const collect: (() => [string, string])[] = [];
+      for (const question of request.questions) {
+        const label = document.createElement('label');
+        label.className = 'run-question';
+        label.textContent = question.header + ' · ' + question.question;
+        const choices = document.createElement('select');
+        const input = document.createElement('input');
+        input.type = question.secret ? 'password' : 'text';
+        input.maxLength = 4_000;
+        input.placeholder = 'Enter an answer';
+        if (question.options.length) {
+          choices.add(new Option('Choose…', ''));
+          question.options.forEach(({ label, description }, index) => {
+            choices.add(
+              new Option(
+                description ? label + ' · ' + description : label,
+                String(index),
+              ),
+            );
+          });
+          if (question.allowOther) choices.add(new Option('Other…', 'other'));
+          label.append(choices);
+        }
+        if (question.allowOther) {
+          label.append(input);
+          input.hidden = !!question.options.length;
+          choices.addEventListener('change', () => {
+            input.hidden = choices.value !== 'other';
+          });
+        }
+        collect.push(() => [
+          question.id,
+          input.hidden || !question.allowOther
+            ? choices.value
+              ? (question.options[Number(choices.value)]?.label ?? '')
+              : ''
+            : input.value,
+        ]);
+        panel.append(label);
+      }
+      panel.append(
+        this.action('Submit answers', () =>
+          this.api.answerQuestions(
+            id,
+            request.chatId,
+            request.id,
+            Object.fromEntries(collect.map((read) => read())),
+          ),
+        ),
+        this.action('Dismiss', () =>
+          this.api.answerQuestions(id, request.chatId, request.id, null),
+        ),
+      );
+      this.approvalPanel.append(panel);
     }
   }
 
@@ -1378,7 +1500,11 @@ export class ChatPane {
         if (document.getSelection()?.isCollapsed !== false) open();
       });
       mark.addEventListener('keydown', (event) => {
-        if (event.key !== 'Enter' && event.key !== ' ') return;
+        if (
+          event.defaultPrevented ||
+          (event.key !== 'Enter' && event.key !== ' ')
+        )
+          return;
         event.preventDefault();
         open();
       });
@@ -1520,10 +1646,23 @@ export class ChatPane {
         question,
         excerpts,
         passages,
-        { lookupEnabled, settings },
+        {
+          lookupEnabled,
+          settings,
+          skillIds: this.skills.selection(chat.id).map(({ id }) => id),
+        },
       );
       if (!dialog.open) return;
       this.showContextPreview(dialog, info, preview);
+      const skills = this.skills.selection(chat.id);
+      if (skills.length)
+        dialog.append(
+          this.contextDetail(
+            'Explicit skill input',
+            skills.map(({ name }) => '$' + name).join('\\n'),
+          ),
+        );
+
       const send = this.action('Send reviewed input', async () => {
         if (this.projectId !== projectId || this.current?.id !== chat.id)
           throw new Error('The selected chat changed. Open a new preview.');
@@ -1577,6 +1716,106 @@ export class ChatPane {
       );
   }
 
+  private async showIntegrations(): Promise<void> {
+    const projectId = this.projectId;
+    if (!projectId) return;
+    this.runSettings.close();
+    const { dialog, close } = this.dialog('Codex integrations');
+    const body = document.createElement('div');
+    body.textContent = 'Checking the Linux host…';
+    dialog.append(body, close);
+    dialog.showModal();
+    try {
+      const inventory = await this.api.integrationInventory(projectId);
+      if (!dialog.open) return;
+      const account = document.createElement('p');
+      account.textContent =
+        inventory.signIn === 'signedIn'
+          ? 'Codex signed in'
+          : inventory.signIn === 'required'
+            ? 'Codex sign-in required'
+            : 'Codex sign-in status unavailable';
+      body.replaceChildren(account);
+      for (const group of inventory.groups) {
+        const heading = document.createElement('h3');
+        heading.textContent = group.kind;
+        const list = document.createElement('ul');
+        for (const {
+          name,
+          configured,
+          usable,
+          signInRequired,
+        } of group.entries) {
+          const line = document.createElement('li');
+          line.textContent =
+            name +
+            ' · ' +
+            (configured ? 'Configured' : 'Reported') +
+            ' · ' +
+            (signInRequired ? 'Sign-in required · ' : '') +
+            (usable ? 'Usable' : 'Disabled in scoped runs');
+          list.append(line);
+        }
+        if (!group.entries.length || !group.verified) {
+          const empty = document.createElement('li');
+          empty.textContent = group.verified
+            ? 'None reported.'
+            : 'Catalog status unavailable.';
+          list.append(empty);
+        }
+        body.append(heading, list);
+      }
+    } catch {
+      body.textContent = 'Codex integration status is unavailable.';
+    }
+  }
+
+  private runningJob(): ChatJob | undefined {
+    return this.current?.turns
+      .flatMap(({ jobs }) => jobs)
+      .find(({ status }) => status === 'running');
+  }
+
+  private async steer(): Promise<void> {
+    const chat = this.current;
+    const job = this.runningJob();
+    const turnId = job?.turnId;
+    if (!chat || !job || !turnId || this.steerButton.disabled) return;
+    const projectId = chat.projectId;
+    const text = this.input.value;
+    const skills = this.skills.selection(chat.id);
+    this.submitting.add(projectId);
+    this.error.hidden = true;
+    this.skills.close();
+    this.renderComposer();
+    try {
+      const result = await this.api.steerChat(
+        projectId,
+        chat.id,
+        job.id,
+        turnId,
+        crypto.randomUUID(),
+        text,
+        skills.map(({ id }) => id),
+      );
+      if (result === 'accepted') {
+        if (this.drafts.get(chat.id) === text) this.drafts.delete(chat.id);
+        this.skills.clear(chat.id, skills);
+        this.notices.set(chat.id, 'Steering accepted.');
+      } else {
+        this.notices.set(
+          chat.id,
+          'The turn ended before steering was accepted. Your draft is ready to send as a follow-up.',
+        );
+      }
+    } catch (error) {
+      if (this.projectId === projectId) this.showError(error);
+    } finally {
+      this.submitting.delete(projectId);
+      if (this.projectId === projectId) await this.refresh(projectId);
+    }
+  }
+
   private renderComposer(): void {
     const id = this.projectId;
     this.runSettings.show(id, this.available);
@@ -1589,13 +1828,34 @@ export class ChatPane {
       ),
     );
     this.input.disabled = !this.current;
+    this.skills.show(id, this.current?.id, this.available && this.codex);
+    this.sendButton.textContent =
+      busy && this.codex ? 'Queue for next turn' : 'Send';
+    const running = this.runningJob();
+    this.steerButton.hidden = !this.codex || !running;
+    const hasAttachments =
+      !!this.current &&
+      !!(
+        this.draftExcerpts.get(this.current.id)?.length ||
+        this.draftPassages.get(this.current.id)?.length
+      );
+    this.steerButton.disabled =
+      !this.available ||
+      !running?.turnId ||
+      !this.input.value.trim() ||
+      hasAttachments ||
+      Boolean(id && this.submitting.has(id));
+    this.steerButton.title = hasAttachments
+      ? 'Use the queue to send file excerpts or quoted passages.'
+      : '';
     this.sendButton.disabled =
       !this.current ||
       !this.available ||
       Boolean(id && this.submitting.has(id)) ||
       !this.runSettings.selected() ||
       !this.input.value.trim();
-    this.previewButton.disabled = this.sendButton.disabled;
+    this.previewButton.disabled =
+      this.sendButton.disabled || (busy && this.codex);
     this.lookup.disabled =
       !this.current ||
       !this.available ||
@@ -1604,9 +1864,8 @@ export class ChatPane {
       !!this.current && this.lookupDrafts.has(this.current.id);
     this.status.textContent = !this.available
       ? 'Locate the project folder to send messages.'
-      : busy
-        ? 'Response in progress. New messages will queue.'
-        : '';
+      : ((this.current && this.notices.get(this.current.id)) ??
+        (busy ? 'Response in progress.' : ''));
   }
 
   private async create(): Promise<void> {
@@ -1639,6 +1898,18 @@ export class ChatPane {
     const settings = this.runSettings.selected();
     if (!id || !chat || !settings || this.sendButton.disabled) return;
     this.runSettings.close();
+    this.skills.close();
+    const queueNext =
+      this.codex &&
+      previewId === undefined &&
+      this.chats.some(({ turns }) =>
+        turns.some(({ jobs }) =>
+          jobs.some(
+            ({ status }) => status === 'running' || status === 'queued',
+          ),
+        ),
+      );
+    const skills = this.skills.selection(chat.id);
     this.submitting.add(id);
     this.error.hidden = true;
     this.renderComposer();
@@ -1652,7 +1923,9 @@ export class ChatPane {
         request?.excerpts !== excerpts ||
         request?.passages !== passages ||
         request?.lookupEnabled !== lookupEnabled ||
-        request?.settings !== settings
+        request?.settings !== settings ||
+        request?.skills !== skills ||
+        request?.queueNext !== queueNext
       ) {
         request = {
           question,
@@ -1660,6 +1933,8 @@ export class ChatPane {
           passages,
           lookupEnabled,
           settings,
+          skills,
+          queueNext,
           id: crypto.randomUUID(),
         };
         this.requestIds.set(chat.id, request);
@@ -1671,9 +1946,20 @@ export class ChatPane {
         request.id,
         excerpts,
         passages,
-        { lookupEnabled, previewId, settings },
+        {
+          lookupEnabled,
+          previewId,
+          settings,
+          queueNext,
+          ...(skills.length ? { skillIds: skills.map(({ id }) => id) } : {}),
+        },
       );
       this.requestIds.delete(chat.id);
+      this.skills.clear(chat.id, skills);
+      this.notices.set(
+        chat.id,
+        queueNext ? 'Follow-up queued.' : 'Message accepted.',
+      );
       this.lookupDrafts.delete(chat.id);
       if (this.draftExcerpts.get(chat.id) === excerpts)
         this.draftExcerpts.delete(chat.id);

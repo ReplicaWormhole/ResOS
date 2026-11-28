@@ -56,3 +56,10 @@ alongside the change. Keep pull requests within one milestone, update affected
 docs with the implementation, and record the commands and manual checks that
 passed. Record consequential design choices in `docs/decisions/` as they
 are made. M01 records build, packaging, and supported Linux targets.
+
+## Live Codex milestones
+
+| Milestone | Requirement IDs | Exit gate |
+| --- | --- | --- |
+| Desktop Codex activity and controls | JOB-03, JOB-04, JOB-05 | Exercise skills, live command and diff display, steering, queueing, and permission handling in the Electron chat. Record the installed App Server version and distinguish fixture and real-run checks. |
+| BoardGPT live controls | BRIDGE-02 | Publish the optional wire contract and fixture in this repository. Check reconnects, input and scope rejection, and the original wire shape. Verify on an available paired iPad. |

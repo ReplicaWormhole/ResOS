@@ -924,3 +924,53 @@ article[data-role='user'] > .message-actions > summary {
   font-size: 0.8rem;
   overflow-wrap: anywhere;
 }
+
+.run-activity {
+  margin: 0 0.75rem;
+  padding: 0.45rem 0.65rem;
+  border: 1px solid var(--line, #81818155);
+  border-radius: 0.5rem;
+  font-size: 0.85rem;
+}
+
+.run-activity > summary {
+  cursor: pointer;
+}
+
+.activity-details {
+  max-height: min(30vh, 18rem);
+  overflow: auto;
+}
+
+.activity-details strong,
+.run-question {
+  display: block;
+  margin-top: 0.5rem;
+}
+
+.activity-details pre,
+#chat-approvals .message-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+#skill-picker {
+  max-height: 12rem;
+  overflow: auto;
+  margin: 0.25rem 0;
+}
+
+#skill-picker button {
+  display: grid;
+  width: 100%;
+  text-align: start;
+  margin-bottom: 0.15rem;
+}
+
+#skill-picker span {
+  font-size: 0.8rem;
+}
+
+#selected-skills button {
+  margin: 0 0.25rem 0.25rem 0;
+}

@@ -25,10 +25,16 @@ import {
   notebookMatches,
 } from '../notebook/lookup.js';
 import { prepareContext } from '../notebook/prepare-context.js';
-import type { ChatRequest, ChatRuntime } from '../runtime/chat-runtime.js';
+import { redactActivity } from '../runtime/codex/activity.js';
+import type {
+  ChatRequest,
+  ChatRuntime,
+  RuntimeControls,
+} from '../runtime/chat-runtime.js';
 import type { Project } from '../shared/desktop-api.js';
 import type {
   ApprovalRequest,
+  QuestionRequest,
   ChatJob,
   ChatTurn,
   ContextOptions,
@@ -45,6 +51,16 @@ import { validRunSettings } from '../shared/run-settings.js';
 
 interface ActiveJob {
   id?: string;
+  chatId?: string;
+  steer?: Parameters<NonNullable<RuntimeControls['steering']>>[0];
+  steeringPending?: Promise<'accepted' | 'ended'>;
+  readonly questions: Map<
+    string,
+    {
+      request: QuestionRequest;
+      resolve: (answers: Record<string, string> | null) => void;
+    }
+  >;
   readonly controller: AbortController;
   readonly approvals: Map<
     string,
@@ -111,9 +127,10 @@ function previewId(
   cwd: string,
   prepared: ReturnType<typeof prepareContext>,
   settings?: RunSettings,
+  skillIds?: string[],
 ): string {
   return createHash('sha256')
-    .update(JSON.stringify([cwd, prepared, settings]))
+    .update(JSON.stringify([cwd, prepared, settings, skillIds]))
     .digest('hex');
 }
 
@@ -352,6 +369,111 @@ export class ChatService {
     return this.active.has(projectId);
   }
 
+  integrationInventory(project: Project) {
+    if (!this.runtime.integrationInventory)
+      throw new Error('Integration inventory requires Codex.');
+    return this.runtime.integrationInventory(project.root);
+  }
+
+  supportsSkills(): boolean {
+    return !!this.runtime.listSkills;
+  }
+
+  async listSkills(project: Project) {
+    return this.runtime.listSkills?.(project.root) ?? [];
+  }
+
+  private skillIds(value: unknown): string[] {
+    if (value === undefined || (Array.isArray(value) && value.length === 0))
+      return [];
+    if (
+      !this.supportsSkills() ||
+      !Array.isArray(value) ||
+      value.length > 5 ||
+      value.some(
+        (id) => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id),
+      ) ||
+      new Set(value).size !== value.length
+    )
+      throw new Error(
+        'Select up to five distinct skills from the project catalog.',
+      );
+    return [...value];
+  }
+
+  async steer(
+    projectId: string,
+    chatId: string,
+    jobId: string,
+    turnId: string,
+    id: string,
+    text: string,
+    rawSkills?: unknown,
+  ): Promise<'accepted' | 'ended'> {
+    if (
+      [chatId, jobId, turnId, id].some(
+        (value) => typeof value !== 'string' || !value || value.length > 128,
+      )
+    )
+      throw new Error('Invalid steering address or request ID.');
+    const { question } = checkDraft(projectId, text, [], []);
+    const skillIds = this.skillIds(rawSkills);
+    const message = { id, text: question, skillIds };
+    const run = async () => {
+      const chat = findChat(
+        await this.notebook.list(projectId),
+        projectId,
+        chatId,
+      );
+      const job = chat.turns
+        .flatMap(({ jobs }) => jobs)
+        .find(({ id }) => id === jobId);
+      if (!job || job.turnId !== turnId) return 'ended' as const;
+      const previous = job.steering?.find((item) => item.id === id);
+      if (previous) {
+        if (!isDeepStrictEqual(previous, message))
+          throw new Error(
+            'This request ID was already used for different input.',
+          );
+        return 'accepted' as const;
+      }
+      const active = this.active.get(projectId);
+      if (
+        active?.id !== jobId ||
+        active.chatId !== chatId ||
+        !active.steer ||
+        job.status !== 'running' ||
+        active.controller.signal.aborted
+      )
+        return 'ended' as const;
+      if ((job.steering?.length ?? 0) >= 20)
+        throw new Error('This run reached its steering message limit.');
+      if ((await active.steer(turnId, id, question, skillIds)) === 'ended')
+        return 'ended' as const;
+      await this.notebook.change((chats) => {
+        const saved = findChat(chats, projectId, chatId)
+          .turns.flatMap(({ jobs }) => jobs)
+          .find(({ id }) => id === jobId);
+        if (!saved) throw new Error('Saved chat response is missing.');
+        (saved.steering ??= []).push(message);
+      });
+      this.notifyChanged(projectId);
+      return 'accepted' as const;
+    };
+    const active = this.active.get(projectId);
+    if (active?.id !== jobId || active.chatId !== chatId) return run();
+    if (active.steeringPending)
+      throw new Error('A steering message is awaiting acknowledgment.');
+    const pending = run();
+    active.steeringPending = pending;
+    try {
+      return await pending;
+    } finally {
+      if (active.steeringPending === pending)
+        active.steeringPending = undefined;
+    }
+  }
+
   async harnessCatalog(cwd: string): Promise<HarnessCatalog> {
     const models = this.runtime.listModels
       ? await this.runtime.listModels(cwd)
@@ -395,12 +517,15 @@ export class ChatService {
 
   private contextOptions(
     value: unknown,
-  ): ContextOptions & { settings: RunSettings } {
+  ): ContextOptions & { settings: RunSettings; skillIds: string[] } {
     if (!value || typeof value !== 'object')
       throw new Error('Invalid context settings.');
     const options = value as ContextOptions;
     if (
       typeof options.lookupEnabled !== 'boolean' ||
+      (options.queueNext !== undefined &&
+        typeof options.queueNext !== 'boolean') ||
+      (options.queueNext && options.previewId !== undefined) ||
       (options.previewId !== undefined &&
         (typeof options.previewId !== 'string' ||
           !/^[a-f0-9]{64}$/.test(options.previewId)))
@@ -410,6 +535,8 @@ export class ChatService {
       throw new Error('This harness does not support notebook lookup.');
     return {
       lookupEnabled: options.lookupEnabled,
+      skillIds: this.skillIds(options.skillIds),
+      queueNext: options.queueNext,
       previewId: options.previewId,
       settings: this.runSettings(options.settings) ?? this.defaultSettings(),
     };
@@ -443,7 +570,12 @@ export class ChatService {
       ...prepared.input,
       context: prepared.context,
       cwd: project.root,
-      previewId: previewId(project.root, prepared, options.settings),
+      previewId: previewId(
+        project.root,
+        prepared,
+        options.settings,
+        options.skillIds,
+      ),
       settings: options.settings,
     };
   }
@@ -466,6 +598,25 @@ export class ChatService {
     const imageId = image
       ? createHash('sha256').update(image).digest('hex')
       : undefined;
+    if (options.skillIds.length) {
+      const chat = findChat(
+        await this.notebook.list(project.id),
+        project.id,
+        conversationId,
+      );
+      // Catalog discovery can start a process. Keep it outside the storage mutation
+      // so that activity from the running job can keep flowing during a queued send.
+      if (!chat.turns.some(({ jobs }) => jobs[0]?.requestId === requestId)) {
+        const available = await this.listSkills(project);
+        if (
+          options.skillIds.some(
+            (id) =>
+              !available.some((skill) => skill.id === id && skill.enabled),
+          )
+        )
+          throw new Error('A selected skill is unavailable in this project.');
+      }
+    }
     const created = await this.notebook.change(async (chats) => {
       const chat = findChat(chats, project.id, conversationId);
       const savedPassages = resolveQuotes(chats, project.id, draft.passages);
@@ -476,6 +627,11 @@ export class ChatService {
         if (
           existing.question !== question ||
           existing.imageId !== imageId ||
+          !isDeepStrictEqual(
+            existing.jobs[0]?.skillIds ?? [],
+            options.skillIds,
+          ) ||
+          !!existing.jobs[0]?.queueNext !== !!options.queueNext ||
           !isDeepStrictEqual(existing.excerpts ?? [], savedExcerpts) ||
           !isDeepStrictEqual(existing.passages ?? [], savedPassages) ||
           (existing.jobs[0]?.input?.lookupEnabled ?? false) !==
@@ -504,7 +660,7 @@ export class ChatService {
       if (
         options.previewId &&
         options.previewId !==
-          previewId(project.root, prepared, options.settings)
+          previewId(project.root, prepared, options.settings, options.skillIds)
       )
         throw new Error(
           'The input changed after the preview. Review the refreshed context and send again.',
@@ -530,6 +686,8 @@ export class ChatService {
             context: prepared.context,
             input: prepared.input,
             settings: options.settings,
+            ...(options.skillIds.length ? { skillIds: options.skillIds } : {}),
+            ...(options.queueNext ? { queueNext: true } : {}),
           },
         ],
       });
@@ -612,6 +770,7 @@ export class ChatService {
         runtime: this.runtimeMode,
         answer: '',
         retryOf: original.id,
+        skillIds: original.skillIds,
         queueOrder: nextQueueOrder(chats),
         context: prepared.context,
         input: prepared.input,
@@ -652,15 +811,78 @@ export class ChatService {
     );
   }
 
-  decideApproval(projectId: string, id: string, accept: boolean): void {
+  decideApproval(
+    projectId: string,
+    id: string,
+    accept: boolean,
+    chatId?: string,
+  ): void {
+    if (typeof accept !== 'boolean')
+      throw new Error('Invalid approval decision.');
     const active = this.active.get(projectId);
     const approval = active?.approvals.get(id);
-    if (!active || !approval)
+    if (
+      !active ||
+      !approval ||
+      (chatId !== undefined && approval.request.chatId !== chatId)
+    )
       throw new Error(
         'This approval request is no longer pending in the selected project.',
       );
     active.approvals.delete(id);
     approval.resolve(accept);
+    this.notifyChanged(projectId);
+  }
+
+  listQuestions(projectId: string): QuestionRequest[] {
+    return [...(this.active.get(projectId)?.questions.values() ?? [])].map(
+      ({ request }) => request,
+    );
+  }
+
+  answerQuestions(
+    projectId: string,
+    chatId: string,
+    id: string,
+    value: unknown,
+  ): void {
+    const active = this.active.get(projectId);
+    const pending = active?.questions.get(id);
+    if (!active || !pending || pending.request.chatId !== chatId)
+      throw new Error(
+        'This question is no longer pending in the selected chat.',
+      );
+    let answers: Record<string, string> | null = null;
+    if (value !== null) {
+      const questions = pending.request.questions;
+      if (
+        !value ||
+        typeof value !== 'object' ||
+        Array.isArray(value) ||
+        Object.keys(value).length !== questions.length
+      )
+        throw new Error('Answer each question or dismiss the request.');
+      answers = Object.fromEntries(
+        questions.map((question) => {
+          const answer = Object.hasOwn(value, question.id)
+            ? (value as Record<string, unknown>)[question.id]
+            : undefined;
+          if (
+            typeof answer !== 'string' ||
+            !answer.trim() ||
+            answer.length > 4_000 ||
+            (!question.allowOther &&
+              !question.options.some(({ label }) => label === answer))
+          )
+            throw new Error(
+              'Choose an offered option or enter a valid answer where allowed.',
+            );
+          return [question.id, answer];
+        }),
+      );
+    }
+    active.questions.delete(id);
+    pending.resolve(answers);
     this.notifyChanged(projectId);
   }
 
@@ -675,6 +897,8 @@ export class ChatService {
   private clearApprovals(active: ActiveJob): void {
     for (const approval of active.approvals.values()) approval.resolve(false);
     active.approvals.clear();
+    for (const question of active.questions.values()) question.resolve(null);
+    active.questions.clear();
   }
 
   private start(projectId: string): void {
@@ -683,6 +907,7 @@ export class ChatService {
     const active: ActiveJob = {
       controller: new AbortController(),
       approvals: new Map(),
+      questions: new Map(),
     };
     this.active.set(projectId, active);
     void this.drain(projectId, active).catch((error: unknown) =>
@@ -703,19 +928,40 @@ export class ChatService {
         }
         const { chat, turn, job } = queued;
         const started = await this.notebook.change((chats) => {
-          const live = chats
-            .find((item) => item.projectId === projectId && item.id === chat.id)
-            ?.turns.find((item) => item.id === turn.id)
-            ?.jobs.find((item) => item.id === job.id);
-          if (live?.status !== 'queued') return false;
+          const liveChat = findChat(chats, projectId, chat.id);
+          const index = liveChat.turns.findIndex((item) => item.id === turn.id);
+          const live = liveChat.turns[index]?.jobs.find(
+            (item) => item.id === job.id,
+          );
+          if (live?.status !== 'queued') return;
+          if (live.queueNext) {
+            const prepared = prepareContext(
+              {
+                question: turn.question,
+                context: contextBefore(liveChat, index),
+                excerpts: turn.excerpts,
+                passages: turn.passages,
+                fileSource: liveChat.fileSource,
+              },
+              live.input?.lookupEnabled ?? false,
+              this.runtime.inputLimitBytes,
+            );
+            live.context = prepared.context;
+            live.input = prepared.input;
+          }
           live.status = 'running';
           live.startedAt = new Date().toISOString();
           active.id = job.id;
-          return true;
+          active.chatId = chat.id;
+          return live;
         });
         if (!started) continue;
-        await this.run(projectId, active, chat, turn, job);
-        active = { controller: new AbortController(), approvals: new Map() };
+        await this.run(projectId, active, chat, turn, started);
+        active = {
+          controller: new AbortController(),
+          approvals: new Map(),
+          questions: new Map(),
+        };
         this.active.set(projectId, active);
       }
     } finally {
@@ -745,6 +991,7 @@ export class ChatService {
       conversationId: chat.id,
       question: turn.question,
       cwd: job.cwd,
+      ...(job.skillIds?.length ? { skillIds: job.skillIds } : {}),
       context: job.context ?? [],
       ...(turn.excerpts?.length ? { excerpts: turn.excerpts } : {}),
       ...(turn.passages?.length ? { passages: turn.passages } : {}),
@@ -765,6 +1012,7 @@ export class ChatService {
     };
     const { signal } = active.controller;
     let lookupCount = 0;
+    let rawSummary = '';
     try {
       this.notifyChanged(projectId);
       if (job.settings?.projectWriteOnly && !(await isAvailable(job.cwd)))
@@ -809,22 +1057,58 @@ export class ChatService {
               steps.push(event.step);
               if (steps.length > 30) steps.shift();
             } else if ('summaryDelta' in event) {
-              activity.summary = (
-                (activity.summary ?? '') + event.summaryDelta
-              ).slice(0, 8_000);
-            } else {
+              rawSummary = (rawSummary + event.summaryDelta).slice(0, 9_000);
+              activity.summary = redactActivity(rawSummary, 8_000);
+            } else if ('summary' in event) {
+              activity.summary = event.summary;
+            } else if ('usage' in event) {
               activity.usage = event.usage;
+            } else if ('plan' in event) {
+              activity.plan = event.plan;
+            } else if ('diff' in event) {
+              activity.diff = event.diff;
+            } else {
+              const items = (activity.items ??= []);
+              const index = items.findIndex(({ id }) => id === event.item.id);
+              if (index === -1) items.push(event.item);
+              else items[index] = event.item;
+              if (items.length > 12) items.shift();
             }
           }),
-        identify: (threadId, turnId, effective) =>
+        steering: (steer) => {
+          active.steer = steer;
+        },
+        ask: (questions, expires) => {
+          if (signal.aborted || expires.aborted || active.questions.size >= 8)
+            return Promise.resolve(null);
+          const id = randomUUID();
+          const cancel = () => {
+            const pending = active.questions.get(id);
+            if (!pending) return;
+            active.questions.delete(id);
+            pending.resolve(null);
+            this.notifyChanged(projectId);
+          };
+          return new Promise<Record<string, string> | null>((resolve) => {
+            active.questions.set(id, {
+              request: { id, jobId: job.id, chatId: chat.id, questions },
+              resolve,
+            });
+            expires.addEventListener('abort', cancel, { once: true });
+            this.notifyChanged(projectId);
+          }).finally(() => expires.removeEventListener('abort', cancel));
+        },
+        identify: (threadId, turnId, effective, submittedText) =>
           update((entry) => {
             entry.threadId = threadId;
             entry.turnId = turnId;
             if (effective) entry.effectiveSettings = effective;
+            if (submittedText) entry.submittedText = submittedText;
             if (job.input) entry.submittedAt = new Date().toISOString();
           }),
         approve: (detail, expires) => {
-          if (signal.aborted || expires?.aborted) return Promise.resolve(false);
+          if (signal.aborted || expires?.aborted || active.approvals.size >= 8)
+            return Promise.resolve(false);
           const id = randomUUID();
           const cancel = () => {
             const pending = active.approvals.get(id);
@@ -847,11 +1131,13 @@ export class ChatService {
           entry.answer += chunk;
         });
       }
+      await active.steeringPending?.catch(() => {});
       await update((entry) => {
         entry.status = signal.aborted ? 'interrupted' : 'complete';
         entry.finishedAt = new Date().toISOString();
       });
     } catch (error) {
+      await active.steeringPending?.catch(() => {});
       await update((entry) => {
         entry.finishedAt = new Date().toISOString();
         entry.status =
@@ -860,7 +1146,10 @@ export class ChatService {
             ? 'interrupted'
             : 'failed';
         if (entry.status === 'failed')
-          entry.error = error instanceof Error ? error.message : String(error);
+          entry.error = redactActivity(
+            error instanceof Error ? error.message : String(error),
+            2_000,
+          );
       });
     } finally {
       this.clearApprovals(active);

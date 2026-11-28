@@ -124,7 +124,13 @@
               tabindex="0"
             ></div>
             <p id="chat-error" role="alert" hidden></p>
+            <details id="live-activity" class="run-activity" hidden>
+              <summary></summary>
+              <div class="activity-details"></div>
+            </details>
             <form id="chat-composer">
+              <div id="selected-skills"></div>
+              <div id="skill-picker" aria-label="Project skills" hidden></div>
               <div id="draft-excerpts"></div>
               <label class="visually-hidden" for="chat-input">Message</label>
               <textarea
@@ -178,6 +184,9 @@
                         <label for="run-mode">Mode</label>
                         <select id="run-mode"></select>
                       </div>
+                      <button id="chat-integrations" type="button">
+                        Integrations
+                      </button>
                       <button id="refresh-models" type="button">
                         Refresh models
                       </button>
@@ -185,6 +194,15 @@
                     <div id="run-settings-status" role="status"></div>
                   </div>
                 </div>
+                <button
+                  id="chat-skills"
+                  type="button"
+                  aria-label="Project skills"
+                  hidden
+                >
+                  Skills
+                </button>
+                <button id="chat-steer" type="button" hidden>Steer now</button>
                 <button id="chat-send" type="submit">Send</button>
               </div>
             </form>

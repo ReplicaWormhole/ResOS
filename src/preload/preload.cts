@@ -8,6 +8,22 @@ const api: DesktopApi = {
   removeProject: (id) => ipcRenderer.invoke('projects:remove', id),
   projectAvailable: (id) => ipcRenderer.invoke('projects:available', id),
   locateProject: (id) => ipcRenderer.invoke('projects:locate', id),
+  integrationInventory: (id) => ipcRenderer.invoke('chats:integrations', id),
+  listSkills: (id) => ipcRenderer.invoke('chats:skills', id),
+  steerChat: (id, chatId, jobId, turnId, requestId, text, skills) =>
+    ipcRenderer.invoke(
+      'chats:steer',
+      id,
+      chatId,
+      jobId,
+      turnId,
+      requestId,
+      text,
+      skills,
+    ),
+  listQuestions: (id) => ipcRenderer.invoke('chats:questions', id),
+  answerQuestions: (id, chatId, requestId, answers) =>
+    ipcRenderer.invoke('chats:answer', id, chatId, requestId, answers),
   listChats: (id) => ipcRenderer.invoke('chats:list', id),
   readChatImage: (id, chatId, messageId) =>
     ipcRenderer.invoke('chats:read-image', id, chatId, messageId),

@@ -2152,3 +2152,140 @@ test(
     }
   },
 );
+
+test(
+  'desktop selects a skill, watches live activity, steers, queues, and keeps a late draft',
+  { timeout: 45_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'resos-live-controls-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const project = join(root, 'Fixture');
+    await mkdir(project);
+    const executablePath = process.env.RESOS_EXECUTABLE;
+    const app = await electron.launch({
+      executablePath,
+      args: executablePath ? [] : ['.'],
+      chromiumSandbox: true,
+      env: {
+        ...process.env,
+        RESOS_RUNTIME: 'codex',
+        RESOS_CODEX_BIN: fileURLToPath(
+          new URL('./fixtures/codex-app-server.mjs', import.meta.url),
+        ),
+        XDG_CONFIG_HOME: join(root, 'config'),
+      },
+    });
+    try {
+      await app.evaluate(({ dialog }, path) => {
+        dialog.showOpenDialog = async () => ({
+          canceled: false,
+          filePaths: [path],
+        });
+      }, project);
+      const window = await app.firstWindow();
+      await window.getByRole('button', { name: 'Add Project' }).click();
+      await window.getByRole('button', { name: 'New chat' }).click();
+      const message = window.getByRole('textbox', { name: 'Message' });
+      const activity = window.locator('#live-activity');
+      await window
+        .getByRole('button', { name: 'Model and thinking settings' })
+        .click();
+      await window.getByLabel('Mode', { exact: true }).selectOption('agent');
+      await window.keyboard.press('Escape');
+      await window
+        .getByRole('button', { name: 'Model and thinking settings' })
+        .click();
+      await window
+        .getByRole('button', { name: 'Integrations', exact: true })
+        .click();
+      const inventory = window.getByRole('dialog', {
+        name: 'Codex integrations',
+      });
+      await inventory
+        .getByText(/Fixture app.*Disabled in scoped runs/)
+        .waitFor();
+      await inventory.getByText(/Sign-in required/).waitFor();
+      await inventory
+        .getByText(/Fixture plugin.*Disabled in scoped runs/)
+        .waitFor();
+      await inventory.getByRole('button', { name: 'Close' }).click();
+      const chooseSkill = async () => {
+        await message.fill('$');
+        const picker = window.locator('#skill-picker');
+        assert.equal(
+          await picker
+            .getByRole('button', { name: /disabled-skill/ })
+            .isDisabled(),
+          true,
+        );
+        await message.fill('$fixture');
+        await picker
+          .getByRole('button', { name: /fixture-skill.*Run the fixture check/ })
+          .click();
+        await window
+          .getByRole('button', { name: 'Remove skill fixture-skill' })
+          .waitFor();
+      };
+      await chooseSkill();
+      await message.fill('live-controls');
+      await window.locator('#chat-send:enabled').click();
+      await activity.locator('summary').click();
+      await activity.getByText('Check fixture', { exact: false }).waitFor();
+      await activity.getByText('live-output', { exact: false }).waitFor();
+      await activity
+        .getByText('+++ b/activity-fixture.txt', { exact: false })
+        .waitFor();
+      assert.doesNotMatch(
+        await activity.innerText(),
+        /my-private-fixture-value/,
+      );
+      assert.equal(
+        await readFile(join(project, 'activity-fixture.txt'), 'utf8'),
+        'fixture\n',
+      );
+      await window
+        .getByRole('button', { name: 'Decline', exact: true })
+        .click();
+      await window
+        .getByRole('combobox', { name: /Which color/ })
+        .selectOption('0');
+      await window.getByRole('button', { name: 'Submit answers' }).click();
+      await message.fill('queued follow-up');
+      await window
+        .getByRole('button', { name: 'Queue for next turn', exact: true })
+        .click();
+      await window.getByText('Follow-up queued.', { exact: true }).waitFor();
+      await message.fill('steered in place');
+      await window.locator('#chat-steer:enabled').click();
+      await window.getByText('Steering accepted.', { exact: true }).waitFor();
+      await window
+        .locator('#chat-transcript')
+        .getByText(/finished follow-up/)
+        .waitFor();
+      await window
+        .locator('#chat-send')
+        .getByText('Send', { exact: true })
+        .waitFor();
+
+      await chooseSkill();
+      await message.fill('steering-race');
+      await window.locator('#chat-send:enabled').click();
+      await window.locator('#chat-steer').waitFor();
+      await message.fill('keep this draft');
+      await window.locator('#chat-steer:enabled').click();
+      await window
+        .getByText(/turn ended before steering was accepted/)
+        .waitFor();
+      assert.equal(await message.inputValue(), 'keep this draft');
+      assert.equal(
+        await window
+          .locator('#chat-transcript')
+          .getByText('keep this draft')
+          .count(),
+        0,
+      );
+    } finally {
+      await app.close();
+    }
+  },
+);

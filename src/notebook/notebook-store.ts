@@ -111,6 +111,14 @@ function isLookup(value: unknown): boolean {
   );
 }
 
+function areSkillIds(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.length <= 5 &&
+    value.every((id) => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id))
+  );
+}
+
 function isContext(value: unknown): boolean {
   return (
     Array.isArray(value) &&
@@ -120,6 +128,9 @@ function isContext(value: unknown): boolean {
         typeof entry.conversationId === 'string' &&
         typeof entry.turnId === 'string' &&
         typeof entry.question === 'string' &&
+        (entry.steering === undefined ||
+          (Array.isArray(entry.steering) &&
+            entry.steering.every((message) => typeof message === 'string'))) &&
         ['answer', 'jobId', 'questionRevisionId', 'answerRevisionId'].every(
           (key) => entry[key] === undefined || typeof entry[key] === 'string',
         ) &&
@@ -176,8 +187,46 @@ function isJob(value: unknown): value is ChatJob {
     typeof value.cwd === 'string' &&
     typeof value.answer === 'string' &&
     (value.error === undefined || typeof value.error === 'string') &&
+    (value.queueNext === undefined || value.queueNext === true) &&
+    (value.skillIds === undefined || areSkillIds(value.skillIds)) &&
+    (value.steering === undefined ||
+      (Array.isArray(value.steering) &&
+        value.steering.length <= 20 &&
+        value.steering.every(
+          (entry) =>
+            isRecord(entry) &&
+            typeof entry.id === 'string' &&
+            typeof entry.text === 'string' &&
+            areSkillIds(entry.skillIds),
+        ))) &&
     (value.activity === undefined ||
       (isRecord(value.activity) &&
+        (value.activity.diff === undefined ||
+          typeof value.activity.diff === 'string') &&
+        (value.activity.items === undefined ||
+          (Array.isArray(value.activity.items) &&
+            value.activity.items.length <= 12 &&
+            value.activity.items.every(
+              (item) =>
+                isRecord(item) &&
+                (item.kind === 'command' || item.kind === 'files') &&
+                typeof item.id === 'string' &&
+                typeof item.title === 'string' &&
+                typeof item.status === 'string' &&
+                (item.output === undefined ||
+                  typeof item.output === 'string') &&
+                (item.exitCode === undefined ||
+                  Number.isSafeInteger(item.exitCode)),
+            ))) &&
+        (value.activity.plan === undefined ||
+          (Array.isArray(value.activity.plan) &&
+            value.activity.plan.length <= 30 &&
+            value.activity.plan.every(
+              (item) =>
+                isRecord(item) &&
+                typeof item.step === 'string' &&
+                typeof item.status === 'string',
+            ))) &&
         (value.activity.steps === undefined ||
           (Array.isArray(value.activity.steps) &&
             value.activity.steps.every((step) => typeof step === 'string'))) &&
@@ -186,7 +235,14 @@ function isJob(value: unknown): value is ChatJob {
         (value.activity.usage === undefined ||
           (isRecord(value.activity.usage) &&
             validUsage(value.activity.usage))))) &&
-    ['startedAt', 'finishedAt', 'threadId', 'turnId', 'submittedAt'].every(
+    [
+      'startedAt',
+      'finishedAt',
+      'threadId',
+      'turnId',
+      'submittedAt',
+      'submittedText',
+    ].every(
       (field) => value[field] === undefined || typeof value[field] === 'string',
     ) &&
     (value.runtime === undefined || validHarness(value.runtime)) &&
