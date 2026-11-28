@@ -75,15 +75,51 @@ interface BridgeRun {
   projectWrite?: true;
   error?: string;
   activity?: ChatJob['activity'];
+  turnId?: string;
+  canSteer?: boolean;
+  steering?: ChatJob['steering'];
+  queueNext?: true;
 }
 
-function wireRun(job: ChatJob): BridgeRun {
+function remoteControlAllowed(
+  job: ChatJob | undefined,
+  projectWrite: boolean,
+): boolean {
+  return (
+    job?.settings?.harness === 'codex' &&
+    (job.settings.mode === 'ask' ||
+      (job.settings.projectWriteOnly === true && projectWrite))
+  );
+}
+
+function wireRun(job: ChatJob, live?: { projectWrite: boolean }): BridgeRun {
+  const { steps, summary, usage } = job.activity ?? {};
+  const legacyActivity = {
+    ...(steps ? { steps } : {}),
+    ...(summary !== undefined ? { summary } : {}),
+    ...(usage ? { usage } : {}),
+  };
   return {
     id: job.id,
     requestId: job.requestId ?? job.id,
     status: job.status,
     ...(job.settings?.projectWriteOnly ? { projectWrite: true as const } : {}),
-    ...(job.activity ? { activity: job.activity } : {}),
+    ...(live && job.activity
+      ? { activity: job.activity }
+      : Object.keys(legacyActivity).length
+        ? { activity: legacyActivity }
+        : {}),
+    ...(live
+      ? {
+          ...(job.turnId ? { turnId: job.turnId } : {}),
+          canSteer:
+            job.status === 'running' &&
+            !!job.turnId &&
+            remoteControlAllowed(job, live.projectWrite),
+          ...(job.steering?.length ? { steering: job.steering } : {}),
+          ...(job.queueNext ? { queueNext: true as const } : {}),
+        }
+      : {}),
     ...(job.status === 'failed'
       ? { error: 'The run failed. See ResOS for details.' }
       : {}),
@@ -172,6 +208,7 @@ function send(response: ServerResponse, status: number, body: unknown): void {
 function snapshot(
   conversation: Conversation,
   conversations: readonly Conversation[],
+  live?: { projectWrite: boolean; pendingRequests: unknown },
 ) {
   const messages: BridgeMessage[] = [];
   const runs: BridgeRun[] = [];
@@ -194,7 +231,7 @@ function snapshot(
           source: answer?.text ?? job.answer,
         });
       }
-      runs.push(wireRun(job));
+      runs.push(wireRun(job, live));
     }
   }
   const discussions = conversations
@@ -209,6 +246,7 @@ function snapshot(
     title: conversation.title,
     messages,
     runs,
+    ...(live ? { pendingRequests: live.pendingRequests } : {}),
     ...(conversation.source
       ? { source: wireAnchor(conversation.source, conversations) }
       : {}),
@@ -352,11 +390,106 @@ export class BridgeServer {
     );
   }
 
+  private async liveState(project: Project, chat: Conversation) {
+    const projectWrite = (await this.options.canWrite?.(project)) === true;
+    const jobs = chat.turns.flatMap(({ jobs }) => jobs);
+    return {
+      projectWrite,
+      pendingRequests: {
+        questions: this.options.chats
+          .listQuestions(project.id)
+          .filter(({ chatId }) => chatId === chat.id)
+          .map((request) => ({
+            ...request,
+            canAnswer:
+              !request.questions.some(({ secret }) => secret) &&
+              remoteControlAllowed(
+                jobs.find(({ id }) => id === request.jobId),
+                projectWrite,
+              ),
+          })),
+        approvals: this.options.chats
+          .listApprovals(project.id)
+          .filter(({ chatId }) => chatId === chat.id)
+          .map((request) => ({ ...request, canDecline: projectWrite })),
+      },
+    };
+  }
+
+  private async answerLiveRequest(
+    project: Project,
+    chat: Conversation,
+    id: string,
+    body: unknown,
+  ) {
+    if (!body || typeof body !== 'object' || Array.isArray(body))
+      throw new BridgeHttpError(
+        400,
+        'Provide a question answer or approval decision.',
+      );
+    const live = await this.liveState(project, chat);
+    const question = live.pendingRequests.questions.find(
+      (item) => item.id === id,
+    );
+    const approval = live.pendingRequests.approvals.find(
+      (item) => item.id === id,
+    );
+    if (!question && !approval)
+      throw new BridgeHttpError(
+        409,
+        'This request is no longer pending in this chat.',
+      );
+    if (question) {
+      if (!question.canAnswer)
+        throw new BridgeHttpError(403, 'Answer this request on the desktop.');
+      if (!('answers' in body) || 'accept' in body)
+        throw new BridgeHttpError(
+          400,
+          'Provide answers or dismiss this question.',
+        );
+      try {
+        this.options.chats.answerQuestions(
+          project.id,
+          chat.id,
+          id,
+          body.answers,
+        );
+      } catch (error) {
+        if (!(error instanceof Error)) throw error;
+        throw new BridgeHttpError(
+          error.message.includes('no longer pending') ? 409 : 400,
+          error.message,
+        );
+      }
+      return;
+    }
+    if (
+      !('accept' in body) ||
+      typeof body.accept !== 'boolean' ||
+      'answers' in body
+    )
+      throw new BridgeHttpError(400, 'Provide a boolean approval decision.');
+    if (body.accept || !approval?.canDecline)
+      throw new BridgeHttpError(
+        403,
+        'This approval is controlled on the desktop.',
+      );
+    try {
+      this.options.chats.decideApproval(project.id, id, false, chat.id);
+    } catch {
+      throw new BridgeHttpError(
+        409,
+        'This request is no longer pending in this chat.',
+      );
+    }
+  }
+
   private streamRun(
     response: ServerResponse,
     projectId: string,
     chatId: string,
     runId: string,
+    liveProject?: Project,
   ): void {
     response.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -384,23 +517,35 @@ export class BridgeServer {
         }
         const chats = await this.options.chats.list(projectId);
         if (closed || response.writableEnded) return;
-        const turn = chats
-          .find(({ id }) => id === chatId)
-          ?.turns.find(({ jobs }) => jobs.some(({ id }) => id === runId));
+        const chat = chats.find(({ id }) => id === chatId);
+        const turn = chat?.turns.find(({ jobs }) =>
+          jobs.some(({ id }) => id === runId),
+        );
         const job = turn?.jobs.find(({ id }) => id === runId);
-        if (!turn || !job) {
+        if (!chat || !turn || !job) {
           response.end();
           return;
         }
-        const run = wireRun(job);
-        const runKey = JSON.stringify(run);
+        const live = liveProject
+          ? await this.liveState(liveProject, chat)
+          : undefined;
+        if (closed || response.writableEnded) return;
+        const run = wireRun(job, live);
+        const requests = live ? { pendingRequests: live.pendingRequests } : {};
+        const runKey = JSON.stringify([run, requests]);
         if (previous !== job.answer || previousRun !== runKey) {
           const reset =
             previous === undefined || !job.answer.startsWith(previous);
           const text = reset ? job.answer : job.answer.slice(previous?.length);
           response.write(
             'data: ' +
-              JSON.stringify({ run, questionId: turn.id, reset, text }) +
+              JSON.stringify({
+                run,
+                questionId: turn.id,
+                reset,
+                text,
+                ...requests,
+              }) +
               '\n\n',
           );
           previous = job.answer;
@@ -471,6 +616,8 @@ export class BridgeServer {
         return;
       }
       const url = new URL(request.url ?? '/', 'http://localhost');
+      const codex = this.options.runtime === 'codex';
+      const optIn = codex && url.searchParams.get('liveControls') === '1';
       const parts = pathSegments(url.pathname);
       if (!parts) {
         send(response, 404, { error: 'Resource not found.' });
@@ -493,7 +640,18 @@ export class BridgeServer {
             'projectFiles',
             'projectPDFs',
             'workspaceDownload',
-            ...(this.options.runtime === 'codex' ? ['runModelSettings'] : []),
+            ...(codex
+              ? [
+                  'runModelSettings',
+                  'structuredRunActivity',
+                  'runSteering',
+                  'queuedFollowUps',
+                  'pendingRunRequests',
+                ]
+              : []),
+            ...(codex && this.options.chats.supportsSkills()
+              ? ['projectSkills']
+              : []),
             ...(this.options.canWrite && this.options.runtime === 'codex'
               ? ['projectWriteRuns']
               : []),
@@ -827,6 +985,25 @@ export class BridgeServer {
         });
         return;
       }
+      if (
+        request.method === 'GET' &&
+        parts.length === 4 &&
+        parts[3] === 'skills' &&
+        codex &&
+        this.options.chats.supportsSkills()
+      ) {
+        try {
+          send(response, 200, {
+            skills: await this.options.chats.listSkills(project),
+          });
+        } catch {
+          throw new BridgeHttpError(
+            503,
+            'The project skill catalog is unavailable.',
+          );
+        }
+        return;
+      }
       const conversations = await this.options.chats.list(project.id);
       if (parts[3] !== 'conversations' || !parts[4]) {
         send(response, 404, { error: 'Resource not found.' });
@@ -838,7 +1015,10 @@ export class BridgeServer {
         return;
       }
       if (request.method === 'GET' && parts.length === 5) {
-        send(response, 200, snapshot(conversation, conversations));
+        const live = optIn
+          ? await this.liveState(project, conversation)
+          : undefined;
+        send(response, 200, snapshot(conversation, conversations, live));
         return;
       }
       if (
@@ -856,7 +1036,13 @@ export class BridgeServer {
           return;
         }
         if (parts[7] === 'events') {
-          this.streamRun(response, project.id, conversation.id, job.id);
+          this.streamRun(
+            response,
+            project.id,
+            conversation.id,
+            job.id,
+            optIn ? project : undefined,
+          );
         } else if (!job.input) {
           send(response, 404, { error: 'This run has no saved input record.' });
         } else {
@@ -948,6 +1134,85 @@ export class BridgeServer {
         send(response, 200, { stopped: true });
         return;
       }
+      if (
+        codex &&
+        request.method === 'POST' &&
+        parts.length === 7 &&
+        parts[5] === 'requests'
+      ) {
+        await this.answerLiveRequest(
+          project,
+          conversation,
+          parts[6]!,
+          await readJson(request),
+        );
+        send(response, 200, { answered: true });
+        return;
+      }
+      if (
+        codex &&
+        request.method === 'POST' &&
+        parts.length === 8 &&
+        parts[5] === 'runs' &&
+        parts[7] === 'steer'
+      ) {
+        const job = conversation.turns
+          .flatMap(({ jobs }) => jobs)
+          .find(({ id }) => id === parts[6]);
+        if (!job) throw new BridgeHttpError(404, 'Run not found.');
+        if (
+          !remoteControlAllowed(
+            job,
+            (await this.options.canWrite?.(project)) === true,
+          )
+        )
+          throw new BridgeHttpError(403, 'Steering is disabled for this run.');
+        const body = await readJson(request);
+        if (
+          !body ||
+          typeof body !== 'object' ||
+          !('source' in body) ||
+          typeof body.source !== 'string' ||
+          !('requestId' in body) ||
+          typeof body.requestId !== 'string' ||
+          !identifier.test(body.requestId) ||
+          !('expectedTurnId' in body) ||
+          typeof body.expectedTurnId !== 'string' ||
+          !identifier.test(body.expectedTurnId)
+        )
+          throw new BridgeHttpError(
+            400,
+            'Provide a message, request ID and expected turn ID.',
+          );
+        try {
+          const status = await this.options.chats.steer(
+            project.id,
+            conversation.id,
+            job.id,
+            body.expectedTurnId,
+            body.requestId,
+            body.source,
+            'skillIds' in body ? body.skillIds : undefined,
+          );
+          send(response, status === 'accepted' ? 200 : 409, { status });
+        } catch (error) {
+          if (!(error instanceof Error)) throw error;
+          if (
+            /Enter a question|selected skill|distinct skills/i.test(
+              error.message,
+            )
+          )
+            throw new BridgeHttpError(400, error.message);
+          if (
+            /request ID was already used|awaiting acknowledgment|message limit/.test(
+              error.message,
+            )
+          )
+            throw new BridgeHttpError(409, error.message);
+          throw new BridgeHttpError(502, 'Codex did not acknowledge steering.');
+        }
+        return;
+      }
       const projectWrite = parts.length === 7 && parts[6] === 'write';
       if (
         request.method === 'POST' &&
@@ -993,6 +1258,18 @@ export class BridgeServer {
         }
         const image =
           'imageJPEG' in body ? readImageUpload(body.imageJPEG) : undefined;
+        const skillIds = 'skillIds' in body ? body.skillIds : undefined;
+        const queueNext = 'queueNext' in body ? body.queueNext : undefined;
+        if (
+          (skillIds !== undefined &&
+            (!codex || !this.options.chats.supportsSkills())) ||
+          (queueNext !== undefined &&
+            (!codex || typeof queueNext !== 'boolean'))
+        )
+          throw new BridgeHttpError(
+            400,
+            'These live controls are unavailable or invalid.',
+          );
         const model = 'model' in body ? body.model : undefined;
         const effort = 'effort' in body ? body.effort : undefined;
         if (
@@ -1038,6 +1315,8 @@ export class BridgeServer {
             {
               lookupEnabled: false,
               settings,
+              skillIds,
+              queueNext,
             },
             image,
           );
@@ -1048,7 +1327,12 @@ export class BridgeServer {
             .flatMap((turn) => turn.jobs)
             .find((attempt) => attempt.requestId === body.requestId);
           if (!job) throw new Error('Could not read the accepted run.');
-          const run = wireRun(job);
+          const run = wireRun(
+            job,
+            optIn || queueNext !== undefined || skillIds !== undefined
+              ? { projectWrite }
+              : undefined,
+          );
           send(response, created ? 202 : 200, run);
         } catch (error) {
           if (
@@ -1060,7 +1344,9 @@ export class BridgeServer {
             });
           } else if (
             error instanceof Error &&
-            /question of at most|Enter a question/.test(error.message)
+            /question of at most|Enter a question|selected skill|distinct skills/i.test(
+              error.message,
+            )
           ) {
             send(response, 400, { error: error.message });
           } else {

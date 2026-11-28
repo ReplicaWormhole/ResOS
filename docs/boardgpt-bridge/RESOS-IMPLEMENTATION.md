@@ -89,3 +89,18 @@ PDF path with an existing parent, and the limit is 32 MiB. ResOS publishes
 the completed file atomically, returns 201 with the file entry, and returns
 409 on a name collision. Both write routes require the existing scoped
 project write grant.
+
+### Optional live Codex controls
+
+For BRIDGE-02, the [wire contract](RESOS-BRIDGE.md#optional-codex-live-controls)
+and [live fixture](BoardGPT/BridgeLiveFixture.json) describe the capabilities
+offered by the Linux host. Capable clients opt into structured snapshots and
+SSE events with `liveControls=1`. Jobs, follow-ups, and acknowledged steering
+use the existing notebook. Pending approvals and questions belong to the
+active runtime and clear when the request resolves or the turn ends.
+
+The host keeps permission decisions. The project write grant permits
+steering an already scoped project-write run. Desktop Agent runs with
+potential escalation retain desktop steering and question control. A
+paired client with a project write grant can decline a pending approval.
+Approving escalation and answering secret questions stay on desktop.

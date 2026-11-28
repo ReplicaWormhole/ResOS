@@ -1,0 +1,116 @@
+{
+  "id": "least-squares",
+  "title": "Least squares",
+  "messages": [
+    {
+      "id": "question-1",
+      "revisionId": "question-1",
+      "role": "user",
+      "source": "Check the least-squares example."
+    },
+    {
+      "id": "run-1",
+      "revisionId": "run-1",
+      "role": "assistant",
+      "source": "I checked the input data."
+    },
+    {
+      "id": "question-2",
+      "revisionId": "question-2",
+      "role": "user",
+      "source": "Then explain the residual."
+    }
+  ],
+  "runs": [
+    {
+      "id": "run-1",
+      "requestId": "fixture-request-1",
+      "status": "running",
+      "turnId": "turn-1",
+      "canSteer": false,
+      "steering": [
+        {
+          "id": "steer-1",
+          "text": "Use the smaller example.",
+          "skillIds": []
+        }
+      ],
+      "activity": {
+        "steps": ["Command started", "Command finished", "File change started"],
+        "plan": [
+          {
+            "step": "Check the sample",
+            "status": "inProgress"
+          }
+        ],
+        "diff": "+++ b/example.txt\n+residual",
+        "items": [
+          {
+            "id": "command-1",
+            "kind": "command",
+            "title": "cat sample.txt",
+            "status": "completed",
+            "output": "sample",
+            "exitCode": 0
+          },
+          {
+            "id": "files-1",
+            "kind": "files",
+            "title": "File changes",
+            "status": "inProgress",
+            "output": "example.txt\n+residual"
+          }
+        ],
+        "summary": "Checking the sample file.",
+        "usage": {
+          "input": 89,
+          "output": 20,
+          "reasoning": 4
+        }
+      }
+    },
+    {
+      "id": "run-2",
+      "requestId": "fixture-request-2",
+      "status": "queued",
+      "queueNext": true,
+      "canSteer": false
+    }
+  ],
+  "pendingRequests": {
+    "questions": [
+      {
+        "id": "question-request-1",
+        "jobId": "run-1",
+        "chatId": "least-squares",
+        "canAnswer": false,
+        "questions": [
+          {
+            "id": "style",
+            "header": "Output",
+            "question": "Which output style should I use?",
+            "secret": false,
+            "allowOther": false,
+            "options": [
+              {
+                "label": "TeX",
+                "description": "Use LaTeX math."
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "approvals": [
+      {
+        "id": "approval-request-1",
+        "chatId": "least-squares",
+        "jobId": "run-1",
+        "kind": "Command execution",
+        "detail": "Read the selected external example\ncat /fixtures/example.txt",
+        "canDecline": true
+      }
+    ]
+  },
+  "discussions": []
+}

@@ -40,3 +40,38 @@ Deduplicate the request ID within the conversation, including after a restart. A
 1. Start the bridge against a disposable project and run the existing demo runtime. Confirm the iPad can read a conversation and post a text question.
 2. Replay the same POST with the same request ID. Confirm the question and attempt appear once in ResOS, including after restart.
 3. Switch to the host's ChatGPT-backed Codex runtime. Send a simple read-only question on the iPad and verify the same answer appears in the originating conversation on both devices.
+
+## Optional Codex live controls
+
+Clients discover `projectSkills`, `structuredRunActivity`, `runSteering`,
+`queuedFollowUps`, and `pendingRunRequests` at `GET /v1/capabilities`. All
+paths below are relative to `/v1/projects/{projectId}`, and require the
+existing bearer token. The [live fixture](BoardGPT/BridgeLiveFixture.json) shows an opted-in snapshot.
+
+| Request                                                      | Behavior                                                                                                                                                                                                                                            |
+| ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /skills`                                                | Returns `{skills:[{id,name,description,enabled}]}`. Send only opaque IDs. ResOS resolves them against the current Linux catalog.                                                                                                                    |
+| `POST /conversations/{chat}/runs`                            | Accepts optional `skillIds` (up to five) and `queueNext` (boolean). The latter captures the final context of earlier turns when the job starts. Existing project write submission applies the same options.                                         |
+| `GET /conversations/{chat}?liveControls=1`                   | Adds `pendingRequests` and opts into structured run data, including queued jobs and accepted steering.                                                                                                                                              |
+| `GET /conversations/{chat}/runs/{run}/events?liveControls=1` | Each SSE update includes the latest opted-in run and conversation `pendingRequests`. Reconnect with a fresh request to receive the current snapshot.                                                                                                |
+| `POST /conversations/{chat}/runs/{run}/steer`                | Accepts `{requestId,expectedTurnId,source,skillIds?}`. Returns 200 with `{status:"accepted"}` or 409 with `{status:"ended"}`. A client keeps its draft on 409. An accepted request ID is replayable.                                                |
+| `POST /conversations/{chat}/requests/{id}`                   | Submit `{answers:{questionId:"answer"}}` or `{answers:null}`. A permitted approval decline uses `{accept:false}`. Returns 200 with `{answered:true}`, 400 for invalid input, 403 for disallowed actions, or 409 for an expired or answered request. |
+
+Run activity extends the existing `steps`, `summary`, and `usage` fields
+with `items` (command or file-change records), `plan`, and `diff`. Entries
+are plain text. Render text as data. `turnId` is the opaque steering
+precondition. Test `canSteer` before enabling the control. The optional
+`steering` array lists acknowledged messages with their request IDs and
+`queueNext` records the submitted follow-up intent. ResOS persists them.
+Queues survive a client disconnect; a host restart applies the existing
+interrupted-job recovery policy.
+
+The pending request object contains `questions` and `approvals`. Each entry
+carries its job and chat ID. `canAnswer` and `canDecline` are server
+decisions. Remote changes to a running turn are allowed for Ask and for
+project-write turns with a current project write grant. Desktop Agent runs
+can have broader turn permissions and retain desktop control. Secret
+questions are answered on desktop. Escalation approvals require a desktop
+decision. A project write grant can decline a displayed approval but cannot
+approve escalation. An enrolled client without opt-in receives the earlier
+snapshot and SSE shape.

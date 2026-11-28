@@ -1,4 +1,4 @@
-/* global Buffer, fetch */
+/* global AbortSignal, Buffer, fetch */
 
 import assert from 'node:assert/strict';
 import {
@@ -13,6 +13,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath, URL } from 'node:url';
 import { TextDecoder } from 'node:util';
 import { setTimeout } from 'node:timers/promises';
 import { BridgeServer } from '../dist/bridge/bridge-server.js';
@@ -20,6 +21,7 @@ import { ChatService } from '../dist/jobs/chat-service.js';
 import { NotebookStore } from '../dist/notebook/notebook-store.js';
 import { ProjectRegistry } from '../dist/projects/project-registry.js';
 import { demoRuntime } from '../dist/runtime/demo-runtime.js';
+import { CodexRuntime } from '../dist/runtime/codex/codex-runtime.js';
 
 async function waitFor(check) {
   for (let i = 0; i < 200; i++) {
@@ -1416,3 +1418,272 @@ test('Folder picker links ordinary folders and uses exclusive, scoped creation',
   assert.equal((await request('folders', folder)).status, 403);
   assert.equal((await request(files, input)).status, 403);
 });
+
+test(
+  'Codex bridge reconnects to skills, activity, queue and requests and enforces live control scope',
+  { timeout: 15_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'resos-live-bridge-'));
+    const project = { id: 'allowed', root, name: 'Activity test' };
+    const runtime = new CodexRuntime(
+      fileURLToPath(
+        new URL('./fixtures/codex-app-server.mjs', import.meta.url),
+      ),
+    );
+    const notebookPath = join(root, 'notebook.json');
+    const service = new ChatService(
+      new NotebookStore(notebookPath),
+      runtime,
+      () => {},
+      'codex',
+    );
+    const chat = await service.create(project.id);
+    const otherChat = await service.create(project.id);
+    let canWrite = false;
+    const bridge = new BridgeServer({
+      token: {
+        value: 'fixture',
+        projectIds: async () => new Set([project.id]),
+      },
+      projects: async () => [project, { ...project, id: 'denied' }],
+      canWrite: async () => canWrite,
+      chats: service,
+      runtime: 'codex',
+    });
+    const { port } = await bridge.listen();
+    t.after(async () => {
+      service.close();
+      await bridge.close();
+      runtime.close();
+      await rm(root, { recursive: true, force: true });
+    });
+    const get = (path, body, token = 'fixture') =>
+      fetch('http://127.0.0.1:' + port + path, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: {
+          authorization: 'Bearer ' + token,
+          'content-type': 'application/json',
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(4_000),
+      });
+    const json = async (path, body) => {
+      const response = await get(path, body);
+      assert.ok(response.ok, await response.clone().text());
+      return response.json();
+    };
+    const base = '/v1/projects/allowed/conversations/' + chat.id;
+    const capabilities = await json('/v1/capabilities');
+    for (const name of [
+      'projectSkills',
+      'structuredRunActivity',
+      'runSteering',
+      'queuedFollowUps',
+      'pendingRunRequests',
+    ])
+      assert.ok(capabilities.features.includes(name));
+    assert.equal((await get('/v1/projects/denied/skills')).status, 404);
+    assert.equal(
+      (await get('/v1/projects/allowed/skills', undefined, 'invalid')).status,
+      401,
+    );
+    const { skills } = await json('/v1/projects/allowed/skills');
+    assert.ok(skills.every((skill) => !('path' in skill)));
+    assert.equal(skills[1].enabled, false);
+    const skillIds = [skills[0].id];
+    const submit = (requestId, source, more = {}) =>
+      get(base + '/runs', { requestId, source, ...more });
+    assert.equal(
+      (await submit('bad', 'live-controls', { skillIds: ['../../SKILL.md'] }))
+        .status,
+      400,
+    );
+    assert.equal(
+      (await submit('disabled', 'live-controls', { skillIds: [skills[1].id] }))
+        .status,
+      400,
+    );
+    const first = await (
+      await submit('initial', 'live-controls', { skillIds })
+    ).json();
+    const state = () => json(base + '?liveControls=1');
+    const submitQueued = () =>
+      submit('next', 'queued follow-up', { queueNext: true });
+    const running = await waitFor(async () => {
+      const snap = await state();
+      return snap.pendingRequests.questions.length &&
+        snap.runs[0].activity?.diff
+        ? snap
+        : undefined;
+    });
+    const runURL = base + '/runs/' + first.id;
+    const events = async () => {
+      const stream = await get(runURL + '/events?liveControls=1');
+      const reader = stream.body.getReader();
+      try {
+        let buffer = '';
+        const decoder = new TextDecoder();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done)
+            assert.fail('The stream ended before publishing its snapshot.');
+          buffer += decoder.decode(value, { stream: true });
+          const frame = buffer.match(/^data: (.*)\n\n/m);
+          if (frame) return JSON.parse(frame[1]);
+        }
+      } finally {
+        await reader.cancel();
+      }
+    };
+    const initial = await events();
+    assert.match(initial.run.activity.items[0].output, /live-output/);
+    assert.doesNotMatch(JSON.stringify(initial), /my-private-fixture-value/);
+    assert.equal(initial.run.canSteer, true);
+    assert.equal((await submitQueued()).status, 202);
+    assert.equal((await submitQueued()).status, 200);
+    const reconnected = await events();
+    assert.equal(reconnected.reset, true);
+    assert.deepEqual(reconnected.run.activity, initial.run.activity);
+    assert.deepEqual(reconnected.pendingRequests, initial.pendingRequests);
+    const afterReconnect = await state();
+    assert.equal(afterReconnect.runs[1].queueNext, true);
+    assert.equal(afterReconnect.runs[1].status, 'queued');
+    const oldClient = await json(base);
+    assert.equal('pendingRequests' in oldClient, false);
+    assert.equal('turnId' in oldClient.runs[0], false);
+    assert.equal('items' in oldClient.runs[0].activity, false);
+
+    const question = running.pendingRequests.questions[0];
+    assert.equal(question.canAnswer, true);
+    assert.equal(running.pendingRequests.approvals.length, 0);
+    const requestPath = base + '/requests/' + question.id;
+    assert.equal(
+      (
+        await get(requestPath.replace(chat.id, otherChat.id), {
+          answers: { color: 'Blue' },
+        })
+      ).status,
+      409,
+    );
+    assert.equal(
+      (await get(requestPath, { answers: { color: 'invalid choice' } })).status,
+      400,
+    );
+    assert.equal(
+      (await get(requestPath, { answers: { color: 'Blue' } })).status,
+      200,
+    );
+    assert.equal(
+      (await get(requestPath, { answers: { color: 'Blue' } })).status,
+      409,
+    );
+    const steering = {
+      source: 'steered in place',
+      requestId: 'steer-one',
+      expectedTurnId: initial.run.turnId,
+    };
+    assert.deepEqual(
+      await (
+        await get(runURL + '/steer', {
+          ...steering,
+          expectedTurnId: 'expired-turn',
+        })
+      ).json(),
+      { status: 'ended' },
+    );
+    assert.deepEqual(await json(runURL + '/steer', steering), {
+      status: 'accepted',
+    });
+    await waitFor(async () => (await state()).runs[1]?.status === 'complete');
+    assert.deepEqual(await json(runURL + '/steer', steering), {
+      status: 'accepted',
+    });
+    assert.equal(
+      (await get(runURL + '/steer', { ...steering, source: 'different text' }))
+        .status,
+      409,
+    );
+    const finished = await state();
+    assert.equal(finished.runs[0].steering.length, 1);
+    assert.equal(finished.runs[0].activity.items[0].exitCode, 0);
+    assert.doesNotMatch(
+      await readFile(notebookPath, 'utf8'),
+      /my-private-fixture-value/,
+    );
+
+    const race = await (
+      await submit('race', 'steering-race', { skillIds })
+    ).json();
+    const ready = await waitFor(async () =>
+      (await state()).runs.find(
+        ({ id, canSteer }) => id === race.id && canSteer,
+      ),
+    );
+    const late = await get(base + '/runs/' + race.id + '/steer', {
+      source: 'Keep this draft',
+      requestId: 'too-late',
+      expectedTurnId: ready.turnId,
+    });
+    assert.equal(late.status, 409);
+    assert.deepEqual(await late.json(), { status: 'ended' });
+    assert.doesNotMatch(JSON.stringify(await state()), /Keep this draft/);
+
+    await service.send(
+      project,
+      otherChat.id,
+      'live-controls',
+      'desktop',
+      [],
+      [],
+      {
+        lookupEnabled: false,
+        skillIds,
+        settings: { harness: 'codex', mode: 'agent' },
+      },
+    );
+    const desktop = base.replace(chat.id, otherChat.id);
+    const pending = await waitFor(async () => {
+      const snap = await json(desktop + '?liveControls=1');
+      return snap.pendingRequests.approvals.length &&
+        snap.pendingRequests.questions.length
+        ? snap
+        : undefined;
+    });
+    const agentRun = pending.runs[0];
+    const approvalPath =
+      desktop + '/requests/' + pending.pendingRequests.approvals[0].id;
+    assert.equal(agentRun.canSteer, false);
+    assert.equal(pending.pendingRequests.questions[0].canAnswer, false);
+    assert.equal((await get(approvalPath, { accept: false })).status, 403);
+    canWrite = true;
+    assert.equal((await get(approvalPath, { accept: true })).status, 403);
+    assert.equal(
+      (
+        await get(desktop + '/runs/' + agentRun.id + '/steer', {
+          ...steering,
+          expectedTurnId: agentRun.turnId,
+        })
+      ).status,
+      403,
+    );
+    assert.equal((await get(approvalPath, { accept: false })).status, 200);
+    assert.equal((await get(approvalPath, { accept: false })).status, 409);
+    await service.stop(project.id, agentRun.id);
+    await waitFor(
+      async () =>
+        (await json(desktop + '?liveControls=1')).runs[0].status ===
+        'interrupted',
+    );
+    const stopped = await json(desktop + '?liveControls=1');
+    assert.deepEqual(stopped.pendingRequests, { approvals: [], questions: [] });
+    assert.equal(
+      (
+        await get(
+          desktop + '/requests/' + pending.pendingRequests.questions[0].id,
+          { answers: { color: 'Blue' } },
+        )
+      ).status,
+      409,
+    );
+  },
+);

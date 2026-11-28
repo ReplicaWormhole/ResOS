@@ -483,3 +483,49 @@ every jump validates the range again before selecting it.
 - Updated the release instructions. Documentation formatting and
   `git diff --check` passed. Adversarial review confirmed that no unique history
   or demo media was lost. No application code changed.
+
+## JOB-03 through JOB-05 and BRIDGE-02
+
+- Codex CLI 0.172.0 generated the local App Server schema. ResOS uses
+  project-scoped `skills/list`, skill input items, `turn/steer` with its
+  expected turn ID, plan and diff notifications, command item events,
+  reasoning summaries, and token updates. The real Electron check selected
+  a skill from a temporary Git project, saw a benign command and the file
+  change, then got a same-turn acknowledgment and the requested reply.
+- The Electron fixture exercised the integration inventory, a declined
+  approval, a question, queued context after steering, and the race where
+  Codex completes before rejecting steering. It verified the draft was kept.
+- The loopback bridge test starts a scoped fixture through the actual Codex
+  adapter. It reconnects the SSE stream, reloads the queue and pending
+  question, and verifies replay, invalid input, scope rejection, and the
+  unchanged response shape for a client without opt-in. A physical BoardGPT
+  run with the new client contract remains unverified.
+- JOB-04 retains the most recent twelve command or file-change items per
+  attempt, a 24,000-character turn diff, a bounded plan, summaries and token
+  totals. The runtime filters known credentials and common secret formats
+  before saving activity. Complete command output lines stream as they
+  arrive. The final event can also include an unterminated output line.
+  Output can contain project data and redaction cannot identify every
+  arbitrary value a command or diff might contain.
+
+### Integration API and project permissions
+
+Open **Model and thinking settings → Integrations** to inspect Linux
+configuration. The installed server supports `config/read`,
+`account/read`, `app/installed`, `plugin/installed`, and
+`mcpServerStatus/list`. The view reads committed app inventory and
+installed or configured plugins and MCP servers. It reports an explicit
+authentication requirement when the API provides one. It leaves other
+authentication states unknown. ResOS calls the MCP status API with
+configured servers disabled, which avoids starting a project server for a
+status check. The real installed CLI returned all three inventory groups.
+
+Enabling or signing in to apps or MCP servers for a run, installing or
+enabling plugins, and granting a paired client authority to approve
+escalations would require separate project permission controls.
+`item/tool/requestUserInput` and app discovery are experimental surfaces
+in the App Server documentation. The plugin marketplace read, install,
+and uninstall endpoints are under development. The inventory avoids
+marketplace changes, account changes, and runtime app refreshes.
+
+[Codex App Server reference](https://learn.chatgpt.com/docs/app-server)
