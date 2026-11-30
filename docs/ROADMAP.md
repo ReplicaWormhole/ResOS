@@ -63,4 +63,8 @@ are made. M01 records build, packaging, and supported Linux targets.
 | --- | --- | --- |
 | Desktop Codex activity and controls | JOB-03, JOB-04, JOB-05 | Exercise skills, live command and diff display, steering, queueing, and permission handling in the Electron chat. Record the installed App Server version and distinguish fixture and real-run checks. |
 | BoardGPT chat titles | CHAT-06 | Verify scoped renames, invalid input, the first-message title, and persistence across bridge restarts. |
+| BoardGPT notebook management | CHAT-07 | Exercise scoped chat deletion and project unlinking via the bridge. |
+| BoardGPT project file discussions | CHAT-08 | Verify persistent scoped file references via the bridge. |
+| BoardGPT annotated chat context | CHAT-09 | Verify chat-scoped PDF updates and immutable run references via the bridge. |
+| BoardGPT project file moves | CHAT-10 | Verify authorized renames and moves with containment and stale-source checks. |
 | BoardGPT live controls | BRIDGE-02 | Publish the optional wire contract and fixture in this repository. Check reconnects, input and scope rejection, and the original wire shape. Verify on an available paired iPad. |

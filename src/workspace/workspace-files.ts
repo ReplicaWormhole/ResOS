@@ -1,7 +1,10 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import {
   link,
+  lstat,
   mkdir,
   open,
   readdir,
@@ -264,6 +267,86 @@ export async function readPDF(root: string, relative: string): Promise<Buffer> {
     await checkLocation();
     return content;
   });
+}
+
+export class WorkspaceMoveConflict extends Error {}
+const moveWithoutReplacing = promisify(execFile);
+
+async function regularFileIdentity(path: string): Promise<string> {
+  const file = await lstat(path, { bigint: true });
+  if (!file.isFile()) throw new Error('Only regular files can be moved.');
+  return createHash('sha256')
+    .update(
+      [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join(':'),
+    )
+    .digest('hex');
+}
+
+export async function fileIdentity(
+  root: string,
+  relative: string,
+): Promise<string> {
+  return withFile(root, relative, async (path, _directory, checkLocation) => {
+    const identity = await regularFileIdentity(path);
+    await checkLocation();
+    return identity;
+  });
+}
+
+export async function moveFile(
+  root: string,
+  source: string,
+  destination: string,
+  identity: string,
+) {
+  if (source === destination)
+    throw new WorkspaceMoveConflict('Choose a different destination.');
+  return withFile(root, source, (from, _sourceDirectory, checkSource) =>
+    withFile(root, destination, async (to, _targetDirectory, checkTarget) => {
+      if ((await regularFileIdentity(from)) !== identity)
+        throw new WorkspaceMoveConflict(
+          'The source file changed. Reopen the move action to try again.',
+        );
+      const revision =
+        source.toLowerCase().endsWith('.pdf') &&
+        destination.toLowerCase().endsWith('.pdf')
+          ? await readBytes(from, maxPDFBytes)
+              .then(({ content }) =>
+                createHash('sha256').update(content).digest('hex'),
+              )
+              .catch(() => undefined)
+          : undefined;
+      await checkSource();
+      await checkTarget();
+      if ((await regularFileIdentity(from)) !== identity)
+        throw new WorkspaceMoveConflict(
+          'The source file changed. Reopen the move action to try again.',
+        );
+      // GNU mv uses an atomic, exclusive rename on Linux. Leave both paths intact
+      // on collisions and refuse the copy-and-delete fallback.
+      try {
+        await moveWithoutReplacing('/usr/bin/mv', [
+          '--no-copy',
+          '--update=none-fail',
+          '--no-target-directory',
+          '--',
+          from.replace('/proc/self/', `/proc/${process.pid}/`),
+          to.replace('/proc/self/', `/proc/${process.pid}/`),
+        ]);
+      } catch (error) {
+        const exists = await lstat(to).then(
+          () => true,
+          () => false,
+        );
+        if (exists)
+          throw new WorkspaceMoveConflict(
+            'A file or folder already exists at the destination.',
+          );
+        throw error;
+      }
+      return { path: destination, ...(revision ? { revision } : {}) };
+    }),
+  );
 }
 
 export async function saveFile(

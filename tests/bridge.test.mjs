@@ -132,16 +132,73 @@ test('Bridge stores a screenshot, scopes reads, and gives the runtime the saved 
       .status,
     400,
   );
+
+  const upload = (content) =>
+    fetch('http://127.0.0.1:' + port + path + '/ink-pdf', {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer fixture',
+        'content-type': 'application/pdf',
+      },
+      body: content,
+    });
+  assert.equal((await upload('%PDF- incomplete')).status, 400);
+  const original = '%PDF-1.4\nfirst revision\n%%EOF';
+  const uploaded = await upload(original);
+  assert.equal(uploaded.status, 200);
+  const { revision } = await uploaded.json();
+  const inkPage = { revision, page: 1 };
+  assert.equal(
+    (await request(base + other.id + '/runs', { ...input, inkPage })).status,
+    404,
+  );
+  assert.equal(
+    (
+      await request(path + '/runs', {
+        ...input,
+        inkPage: { ...inkPage, page: 0 },
+      })
+    ).status,
+    400,
+  );
+  input.inkPage = inkPage;
   assert.equal((await request(path + '/runs', input)).status, 202);
   assert.equal((await request(path + '/runs', input)).status, 200);
   assert.equal(
-    (await request(path + '/runs', { ...input, imageJPEG: undefined })).status,
+    (
+      await request(path + '/runs', {
+        ...input,
+        imageJPEG: undefined,
+        inkPage: undefined,
+      })
+    ).status,
     409,
   );
   const completed = await waitFor(async () => {
     const saved = await (await request(path)).json();
     return saved.runs[0]?.status === 'complete' && saved;
   });
+  const next = await (await upload('%PDF-1.4\nupdated drawing\n%%EOF')).json();
+  assert.notEqual(next.revision, revision);
+  const savedPDF = await request(path + '/ink-pdf/' + revision);
+  assert.equal(await savedPDF.text(), original);
+  assert.equal(
+    (await request(base + other.id + '/ink-pdf/' + revision)).status,
+    404,
+  );
+  const refreshed = await (await request(path)).json();
+  assert.equal(refreshed.inkPDFRevision, next.revision);
+  assert.deepEqual(refreshed.messages[0].inkPage, inkPage);
+  assert.equal(
+    (
+      await request(path + '/runs', {
+        ...input,
+        inkPage: { ...inkPage, page: 2 },
+      })
+    ).status,
+    409,
+  );
+  delete input.inkPage;
   assert.deepEqual(seen, jpeg);
   const message = completed.messages[0];
   assert.match(message.imageId, /^[a-f0-9]{64}$/);
@@ -650,6 +707,45 @@ test('Bridge downloads and document writes enforce project scope and preserve co
     ),
     pdf,
   );
+  const identity = async (path, id = project.id) =>
+    await (await request(id, 'workspace-file-identity', path)).json();
+  const move = (from, destination, identity, id = project.id) =>
+    request(id, 'workspace-move', from, { destination, identity });
+  const from = 'notes.md';
+  const original = await identity(from);
+  assert.match(original.identity, /^[a-f0-9]{64}$/);
+  assert.equal((await move(from, 'binary.bin', original.identity)).status, 409);
+  assert.equal(
+    (await move(from, '../outside.md', original.identity)).status,
+    400,
+  );
+  assert.equal(
+    (await move(from, 'renamed.md', original.identity, readOnly.id)).status,
+    403,
+  );
+  assert.equal(
+    (await move(from, 'renamed.md', original.identity, hidden.id)).status,
+    404,
+  );
+  assert.equal(
+    (await request(project.id, 'workspace-file-identity', 'link')).status,
+    404,
+  );
+  await writeFile(join(root, from), 'updated on disk');
+  assert.equal((await move(from, 'renamed.md', original.identity)).status, 409);
+  const fresh = await identity(from);
+  const renamed = await move(from, 'renamed.md', fresh.identity);
+  assert.equal(renamed.status, 200);
+  assert.deepEqual(await renamed.json(), { path: 'renamed.md' });
+  assert.equal(
+    await readFile(join(root, 'renamed.md'), 'utf8'),
+    'updated on disk',
+  );
+  await assert.rejects(readFile(join(root, from)));
+  assert.deepEqual(
+    await readFile(join(root, 'binary.bin')),
+    Buffer.from([0, 255, 15]),
+  );
 });
 
 test('Bridge discussions preserve UTF-8 anchors, revisions, nesting, and demo Ask replies', async (t) => {
@@ -702,6 +798,8 @@ test('Bridge discussions preserve UTF-8 anchors, revisions, nesting, and demo As
       'createChat',
       'renameChat',
       'projectFiles',
+      'chatFiles',
+      'chatInkPDF',
       'projectPDFs',
       'workspaceDownload',
     ],
@@ -1163,6 +1261,8 @@ test('Bridge links allowed repositories and creates retryable, project-scoped ch
         ),
     },
     projects: () => registry.list(),
+    manageNotebook: true,
+    removeProject: (id) => registry.remove(id),
     addProject: (path) => registry.add(path, allowed),
     chats: service,
     runtime: 'demo',
@@ -1333,6 +1433,83 @@ test('Bridge links allowed repositories and creates retryable, project-scoped ch
   assert.ok(Number.isFinite(active.lastActivity));
   assert.ok(Math.abs(active.lastActivity - Date.now() / 1000) < 60);
   assert.equal((await reopened.list(project.id)).length, 1);
+  assert.ok(features.includes('chatFiles'));
+  const link = { path: 'notes/α #.tex', line: 1 };
+  for (const invalid of [
+    { path: '../outside/outside.txt' },
+    { path: '.env' },
+    { ...link, line: 0 },
+    { ...link, page: 1 },
+  ]) {
+    assert.equal((await request(conversation + '/files', invalid)).status, 400);
+  }
+  assert.equal(
+    (await request(conversation + '/files', { path: 'shortcut' })).status,
+    404,
+  );
+  assert.equal(
+    (await request(chatPath(hidden.id) + '/' + saved.id + '/files', link))
+      .status,
+    404,
+  );
+  for (let count = 0; count < 2; count++) {
+    const linked = await request(conversation + '/files', link);
+    assert.equal(linked.status, 200);
+    assert.deepEqual(await linked.json(), [link]);
+  }
+  assert.deepEqual((await (await request(conversation)).json()).files, [link]);
+  const reopenedLinks = new ChatService(
+    new NotebookStore(notebookFile),
+    demoRuntime,
+    () => {},
+  );
+  assert.deepEqual((await reopenedLinks.list(project.id))[0].files, [link]);
+
+  assert.ok(
+    features.includes('deleteChat') && features.includes('removeProject'),
+  );
+  const projectPath = projects + '/' + project.id;
+  const deleteChat = conversation + '/delete';
+  assert.equal((await request(deleteChat, {}, 'wrong')).status, 401);
+  assert.equal(
+    (await request(projects + '/' + hidden.id + '/remove', {})).status,
+    404,
+  );
+  const snapshot = await (await request(conversation)).json();
+  const message = snapshot.messages[0];
+  const branch = async (startByte, endByte) => {
+    const response = await request(conversation + '/discussions', {
+      messageId: message.id,
+      revisionId: message.revisionId,
+      startByte,
+      endByte,
+    });
+    assert.ok(response.ok);
+    return (await response.json()).id;
+  };
+  const deletedBranch = await branch(0, 4);
+  const keptBranch = await branch(5, 8);
+  const resultDelete = await request(
+    chatPath(project.id) + '/' + deletedBranch + '/delete',
+    {},
+  );
+  assert.deepEqual(await resultDelete.json(), { deleted: [deletedBranch] });
+  const kept = await (await request(chatPath(project.id))).json();
+  assert.deepEqual(
+    kept.map(({ id }) => id).sort(),
+    [saved.id, keptBranch].sort(),
+  );
+  assert.equal((await request(deleteChat, {}, 'wrong')).status, 401);
+  const removed = await request(projectPath + '/remove', {});
+  assert.deepEqual(await removed.json(), { id: project.id });
+  assert.equal((await request(conversation)).status, 404);
+  assert.equal(await readFile(join(repo, 'notes', 'α #.tex'), 'utf8'), 'hello');
+  const relinked = await (await request(projects, { path: repo })).json();
+  assert.equal(relinked.id, project.id);
+  assert.equal((await request(conversation)).status, 200);
+  const deleted = await (await request(deleteChat, {})).json();
+  assert.deepEqual(deleted.deleted.sort(), [saved.id, keptBranch].sort());
+  assert.deepEqual(await (await request(chatPath(project.id))).json(), []);
 });
 
 test('Bridge write runs require scoped opt-in and can be stopped without changing the saved permission', async (t) => {
@@ -1392,6 +1569,7 @@ test('Bridge write runs require scoped opt-in and can be stopped without changin
       'workspaceCreate',
       'workspaceEdit',
       'workspaceSavePDF',
+      'workspaceMove',
       'projectWriteRuns',
     ],
   });

@@ -1,4 +1,8 @@
-import type { FileExcerpt, FileSource } from './notebook-api.js';
+import type {
+  ChatFileReference,
+  FileExcerpt,
+  FileSource,
+} from './notebook-api.js';
 
 export const MAX_FILE_EXCERPTS = 5;
 export const MAX_EXCERPT_CHARS = 12_000;
@@ -13,6 +17,26 @@ export function validFilePath(path: unknown): path is string {
         (part) =>
           !part || ['.', '..', '.git'].includes(part) || part.includes('\0'),
       )
+  );
+}
+
+export const MAX_CHAT_FILES = 30;
+
+export function validChatFileReference(
+  value: unknown,
+): value is ChatFileReference {
+  if (!value || typeof value !== 'object') return false;
+  const { path, page, line } = value as ChatFileReference;
+  if (
+    !validFilePath(path) ||
+    /[\p{Cc}\\]/u.test(path) ||
+    path.split('/').some((part) => part.startsWith('.'))
+  )
+    return false;
+  const pdf = path.toLowerCase().endsWith('.pdf');
+  return (
+    (page === undefined || (pdf && Number.isSafeInteger(page) && page >= 1)) &&
+    (line === undefined || (!pdf && Number.isSafeInteger(line) && line >= 1))
   );
 }
 

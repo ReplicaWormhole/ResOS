@@ -184,6 +184,11 @@ export interface ChatJob extends MessageHistory {
   error?: string;
 }
 
+export interface ChatInkPage {
+  revision: string;
+  page: number;
+}
+
 export interface ChatTurn extends MessageHistory {
   id: string;
   question: string;
@@ -191,6 +196,13 @@ export interface ChatTurn extends MessageHistory {
   excerpts?: FileExcerpt[];
   passages?: Passage[];
   imageId?: string;
+  inkPage?: ChatInkPage;
+}
+
+export interface ChatFileReference {
+  path: string;
+  page?: number;
+  line?: number;
 }
 
 export interface Conversation {
@@ -201,6 +213,8 @@ export interface Conversation {
   turns: ChatTurn[];
   source?: DiscussionSource;
   fileSource?: FileSource;
+  files?: ChatFileReference[];
+  inkPDFRevision?: string;
 }
 
 export interface ChatApi {

@@ -433,6 +433,8 @@ async function openWindow(): Promise<void> {
           new Set((await registry.list()).map((project) => project.id)),
       },
       projects: () => registry.list(),
+      manageNotebook: true,
+      removeProject: (id) => registry.remove(id),
       ...(repoRoot
         ? {
             addProject: (path: string) => registry.add(path, repoRoot),

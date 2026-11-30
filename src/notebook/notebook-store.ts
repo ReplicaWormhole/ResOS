@@ -1,10 +1,19 @@
 import { Buffer } from 'node:buffer';
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  access,
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   validFileExcerpt,
   validFileExcerpts,
+  MAX_CHAT_FILES,
+  validChatFileReference,
   validFileSource,
 } from '../shared/file-excerpt.js';
 import type {
@@ -273,6 +282,22 @@ function isJob(value: unknown): value is ChatJob {
   );
 }
 
+export function validInkRevision(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+}
+
+export function validInkPage(
+  value: unknown,
+): value is { revision: string; page: number } {
+  return (
+    isRecord(value) &&
+    validInkRevision(value.revision) &&
+    typeof value.page === 'number' &&
+    Number.isSafeInteger(value.page) &&
+    value.page >= 1
+  );
+}
+
 function isTurn(value: unknown): value is ChatTurn {
   return (
     isRecord(value) &&
@@ -281,6 +306,8 @@ function isTurn(value: unknown): value is ChatTurn {
     (value.imageId === undefined ||
       (typeof value.imageId === 'string' &&
         /^[0-9a-f]{64}$/.test(value.imageId))) &&
+    (value.inkPage === undefined ||
+      (value.imageId !== undefined && validInkPage(value.inkPage))) &&
     (value.excerpts === undefined || validFileExcerpts(value.excerpts)) &&
     (value.passages === undefined || arePassages(value.passages)) &&
     isHistory(value) &&
@@ -305,6 +332,12 @@ function isConversation(value: unknown): value is Conversation {
       (validFileSource(value.fileSource) &&
         (!value.fileSource.excerpt ||
           value.fileSource.excerpt.projectId === value.projectId))) &&
+    (value.files === undefined ||
+      (Array.isArray(value.files) &&
+        value.files.length <= MAX_CHAT_FILES &&
+        value.files.every(validChatFileReference))) &&
+    (value.inkPDFRevision === undefined ||
+      validInkRevision(value.inkPDFRevision)) &&
     Array.isArray(value.turns) &&
     value.turns.every(isTurn)
   );
@@ -331,6 +364,59 @@ export class NotebookStore {
 
   async saveImage(id: string, bytes: Buffer): Promise<void> {
     const destination = this.imagePath(id);
+    await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
+    const temporary = destination + '.' + randomUUID() + '.tmp';
+    try {
+      await writeFile(temporary, bytes, { mode: 0o600, flag: 'wx' });
+      await rename(temporary, destination);
+    } finally {
+      await rm(temporary, { force: true });
+    }
+  }
+
+  private inkFolder(projectId: string, chatId: string): string {
+    const key = createHash('sha256')
+      .update(JSON.stringify([projectId, chatId]))
+      .digest('hex');
+    return join(dirname(this.filePath), 'chat-ink', key);
+  }
+
+  private inkPath(projectId: string, chatId: string, revision: string): string {
+    if (!validInkRevision(revision))
+      throw new Error('Invalid ink PDF revision.');
+    return join(this.inkFolder(projectId, chatId), revision + '.pdf');
+  }
+
+  async hasInkPDF(
+    projectId: string,
+    chatId: string,
+    revision: string,
+  ): Promise<boolean> {
+    try {
+      await access(this.inkPath(projectId, chatId, revision));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return false;
+    }
+  }
+
+  readInkPDF(
+    projectId: string,
+    chatId: string,
+    revision: string,
+  ): Promise<Buffer> {
+    return readFile(this.inkPath(projectId, chatId, revision));
+  }
+
+  async saveInkPDF(
+    projectId: string,
+    chatId: string,
+    revision: string,
+    bytes: Buffer,
+  ): Promise<void> {
+    if (await this.hasInkPDF(projectId, chatId, revision)) return;
+    const destination = this.inkPath(projectId, chatId, revision);
     await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
     const temporary = destination + '.' + randomUUID() + '.tmp';
     try {

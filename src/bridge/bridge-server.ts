@@ -11,6 +11,9 @@ import {
   createEntry,
   createPDF,
   downloadFile,
+  fileIdentity,
+  moveFile,
+  WorkspaceMoveConflict,
   listDirectory,
   maxPDFBytes,
   readFile,
@@ -18,9 +21,16 @@ import {
   saveFile,
 } from '../workspace/workspace-files.js';
 import { InvalidRepositoryError } from '../projects/project-registry.js';
-import type { ChatService } from '../jobs/chat-service.js';
+import {
+  ActiveChatDeletionError,
+  MissingChatInkError,
+  type ChatService,
+} from '../jobs/chat-service.js';
+import { validInkPage, validInkRevision } from '../notebook/notebook-store.js';
+import { validChatFileReference } from '../shared/file-excerpt.js';
 import { locateMessage, revisionsOf } from '../shared/message-history.js';
 import type {
+  ChatInkPage,
   ChatJob,
   Conversation,
   MessageRevision,
@@ -49,6 +59,8 @@ export interface BridgeToken {
 export interface BridgeOptions {
   readonly token: BridgeToken;
   readonly projects: () => Promise<readonly Project[]>;
+  readonly manageNotebook?: boolean;
+  readonly removeProject?: (id: string) => Promise<void>;
   readonly addProject?: (path: string) => Promise<Project>;
   readonly canWrite?: (project: Project) => Promise<boolean>;
   readonly folderPicker?: {
@@ -66,6 +78,7 @@ interface BridgeMessage {
   role: 'user' | 'assistant';
   source: string;
   imageId?: string;
+  inkPage?: ChatInkPage;
 }
 
 interface BridgeRun {
@@ -221,6 +234,7 @@ function snapshot(
       role: 'user',
       source: question?.text ?? turn.question,
       ...(turn.imageId ? { imageId: turn.imageId } : {}),
+      ...(turn.inkPage ? { inkPage: turn.inkPage } : {}),
     });
     for (const job of turn.jobs) {
       if (job.answer || job.status === 'complete') {
@@ -248,6 +262,10 @@ function snapshot(
     title: conversation.title,
     messages,
     runs,
+    ...(conversation.files?.length ? { files: conversation.files } : {}),
+    ...(conversation.inkPDFRevision
+      ? { inkPDFRevision: conversation.inkPDFRevision }
+      : {}),
     ...(live ? { pendingRequests: live.pendingRequests } : {}),
     ...(conversation.source
       ? { source: wireAnchor(conversation.source, conversations) }
@@ -641,7 +659,13 @@ export class BridgeServer {
             'recentAnswers',
             'createChat',
             'renameChat',
+            ...(this.options.manageNotebook ? ['deleteChat'] : []),
+            ...(this.options.manageNotebook && this.options.removeProject
+              ? ['removeProject']
+              : []),
             'projectFiles',
+            'chatFiles',
+            'chatInkPDF',
             'projectPDFs',
             'workspaceDownload',
             ...(codex
@@ -838,6 +862,32 @@ export class BridgeServer {
         return;
       }
       if (
+        request.method === 'POST' &&
+        parts.length === 4 &&
+        parts[3] === 'remove'
+      ) {
+        if (!this.options.manageNotebook || !this.options.removeProject)
+          throw new BridgeHttpError(403, 'Project removal is disabled.');
+        const conversations = await this.options.chats.list(project.id);
+        if (
+          this.options.chats.isRunning(project.id) ||
+          conversations.some(({ turns }) =>
+            turns.some(({ jobs }) =>
+              jobs.some(
+                ({ status }) => status === 'queued' || status === 'running',
+              ),
+            ),
+          )
+        )
+          throw new BridgeHttpError(
+            409,
+            'Stop or wait for responses before removing this project.',
+          );
+        await this.options.removeProject(project.id);
+        send(response, 200, { id: project.id });
+        return;
+      }
+      if (
         request.method === 'GET' &&
         parts.length === 4 &&
         parts[3] === 'models' &&
@@ -845,6 +895,59 @@ export class BridgeServer {
       ) {
         const { models } = await this.modelCatalog(project);
         send(response, 200, { models });
+        return;
+      }
+      if (
+        parts.length === 4 &&
+        ((request.method === 'GET' && parts[3] === 'workspace-file-identity') ||
+          (request.method === 'POST' && parts[3] === 'workspace-move'))
+      ) {
+        if (!(await this.options.canWrite?.(project)))
+          throw new BridgeHttpError(
+            403,
+            'File moves are disabled for this project.',
+          );
+        const path = url.searchParams.get('path');
+        if (!visiblePath(path) || !path)
+          throw new BridgeHttpError(400, 'Choose a visible project file.');
+        if (request.method === 'GET') {
+          try {
+            send(response, 200, {
+              identity: await fileIdentity(project.root, path),
+            });
+          } catch {
+            throw new BridgeHttpError(404, 'File not found.');
+          }
+          return;
+        }
+        const body = await readJson(request);
+        if (
+          !body ||
+          typeof body !== 'object' ||
+          !('destination' in body) ||
+          !visiblePath(body.destination) ||
+          !body.destination ||
+          !('identity' in body) ||
+          !validInkRevision(body.identity)
+        )
+          throw new BridgeHttpError(
+            400,
+            'Choose a visible destination and a valid source identity.',
+          );
+        try {
+          send(
+            response,
+            200,
+            await moveFile(project.root, path, body.destination, body.identity),
+          );
+        } catch (error) {
+          if (error instanceof WorkspaceMoveConflict)
+            throw new BridgeHttpError(409, error.message);
+          throw new BridgeHttpError(
+            409,
+            'Could not move the source within this project.',
+          );
+        }
         return;
       }
       if (
@@ -1063,6 +1166,7 @@ export class BridgeServer {
                 'workspaceCreate',
                 'workspaceEdit',
                 'workspaceSavePDF',
+                'workspaceMove',
                 ...(this.options.runtime === 'codex'
                   ? ['projectWriteRuns']
                   : []),
@@ -1103,6 +1207,61 @@ export class BridgeServer {
       if (
         request.method === 'POST' &&
         parts.length === 6 &&
+        parts[5] === 'delete'
+      ) {
+        if (!this.options.manageNotebook)
+          throw new BridgeHttpError(403, 'Chat deletion is disabled.');
+        try {
+          const deleted = await this.options.chats.deleteChat(
+            project.id,
+            conversation.id,
+          );
+          send(response, 200, { deleted });
+        } catch (error) {
+          if (!(error instanceof ActiveChatDeletionError)) throw error;
+          throw new BridgeHttpError(409, error.message);
+        }
+        return;
+      }
+      if (
+        request.method === 'POST' &&
+        parts.length === 6 &&
+        parts[5] === 'files'
+      ) {
+        const body = await readJson(request);
+        if (!validChatFileReference(body))
+          throw new BridgeHttpError(
+            400,
+            'Choose a visible project PDF or text file.',
+          );
+        const { path, page, line } = body;
+        try {
+          if (path.toLowerCase().endsWith('.pdf'))
+            await readPDF(project.root, path);
+          else await readFile(project.root, path);
+        } catch {
+          throw new BridgeHttpError(404, 'File not found.');
+        }
+        const files = await this.options.chats.linkChatFile(
+          project.id,
+          conversation.id,
+          {
+            path,
+            ...(page === undefined ? {} : { page }),
+            ...(line === undefined ? {} : { line }),
+          },
+        );
+        if (!files)
+          throw new BridgeHttpError(
+            409,
+            'This chat has too many linked files.',
+          );
+        send(response, 200, files);
+        return;
+      }
+      if (
+        request.method === 'POST' &&
+        parts.length === 6 &&
         parts[5] === 'rename'
       ) {
         const body = await readJson(request);
@@ -1126,6 +1285,49 @@ export class BridgeServer {
         if (!renamed) throw new BridgeHttpError(404, 'Conversation not found.');
         send(response, 200, { id: renamed.id, title: renamed.title });
         return;
+      }
+      if (parts[5] === 'ink-pdf') {
+        if (request.method === 'POST' && parts.length === 6) {
+          if (request.headers['content-type'] !== 'application/pdf')
+            throw new BridgeHttpError(400, 'Choose a PDF.');
+          const pdf = await readBody(request, maxPDFBytes);
+          if (
+            pdf.subarray(0, 5).toString('ascii') !== '%PDF-' ||
+            !pdf.subarray(-1024).includes(Buffer.from('%%EOF'))
+          )
+            throw new BridgeHttpError(400, 'Choose a complete PDF.');
+          const revision = await this.options.chats.publishInkPDF(
+            project.id,
+            conversation.id,
+            pdf,
+          );
+          send(response, 200, { revision });
+          return;
+        }
+        if (
+          request.method === 'GET' &&
+          parts.length === 7 &&
+          validInkRevision(parts[6])
+        ) {
+          try {
+            const pdf = await this.options.chats.readInkPDF(
+              project.id,
+              conversation.id,
+              parts[6],
+            );
+            response.writeHead(200, {
+              'Content-Type': 'application/pdf',
+              'Content-Length': pdf.length,
+              'Cache-Control': 'no-store',
+            });
+            response.end(pdf);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+            throw new BridgeHttpError(404, 'Chat PDF revision not found.');
+          }
+          return;
+        }
+        throw new BridgeHttpError(404, 'Resource not found.');
       }
       if (request.method === 'GET' && parts.length === 5) {
         const live = optIn
@@ -1371,6 +1573,12 @@ export class BridgeServer {
         }
         const image =
           'imageJPEG' in body ? readImageUpload(body.imageJPEG) : undefined;
+        const inkPage = 'inkPage' in body ? body.inkPage : undefined;
+        if (inkPage !== undefined && (!image || !validInkPage(inkPage)))
+          throw new BridgeHttpError(
+            400,
+            'Drawing context needs a valid revision, page, and image.',
+          );
         const skillIds = 'skillIds' in body ? body.skillIds : undefined;
         const queueNext = 'queueNext' in body ? body.queueNext : undefined;
         if (
@@ -1432,6 +1640,9 @@ export class BridgeServer {
               queueNext,
             },
             image,
+            inkPage === undefined
+              ? undefined
+              : { revision: inkPage.revision, page: inkPage.page },
           );
           const saved = (await this.options.chats.list(project.id)).find(
             ({ id }) => id === conversation.id,
@@ -1448,6 +1659,9 @@ export class BridgeServer {
           );
           send(response, created ? 202 : 200, run);
         } catch (error) {
+          if (error instanceof MissingChatInkError) {
+            throw new BridgeHttpError(404, error.message);
+          }
           if (
             error instanceof Error &&
             error.message.includes('already used for different input')

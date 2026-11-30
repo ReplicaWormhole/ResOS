@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Buffer } from 'node:buffer';
 import {
   copyFileExcerpt,
+  MAX_CHAT_FILES,
   validFileExcerpt,
   validFileExcerpts,
   validFileSource,
@@ -33,6 +34,8 @@ import type {
 } from '../runtime/chat-runtime.js';
 import type { Project } from '../shared/desktop-api.js';
 import type {
+  ChatInkPage,
+  ChatFileReference,
   ApprovalRequest,
   QuestionRequest,
   ChatJob,
@@ -134,6 +137,9 @@ function previewId(
     .digest('hex');
 }
 
+export class ActiveChatDeletionError extends Error {}
+export class MissingChatInkError extends Error {}
+
 export class ChatService {
   private readonly active = new Map<string, ActiveJob>();
   private closing = false;
@@ -199,7 +205,7 @@ export class ChatService {
           ({ job }) => job.status === 'queued' || job.status === 'running',
         )
       )
-        throw new Error(
+        throw new ActiveChatDeletionError(
           'Stop or wait for responses in this chat and its discussions before deleting it.',
         );
       for (let index = chats.length - 1; index >= 0; index--) {
@@ -259,6 +265,46 @@ export class ChatService {
     });
     if (chat) this.notifyChanged(projectId);
     return chat;
+  }
+
+  async publishInkPDF(
+    projectId: string,
+    chatId: string,
+    bytes: Buffer,
+  ): Promise<string> {
+    const revision = createHash('sha256').update(bytes).digest('hex');
+    await this.notebook.change(async (chats) => {
+      const chat = findChat(chats, projectId, chatId);
+      await this.notebook.saveInkPDF(projectId, chatId, revision, bytes);
+      chat.inkPDFRevision = revision;
+    });
+    return revision;
+  }
+
+  readInkPDF(
+    projectId: string,
+    chatId: string,
+    revision: string,
+  ): Promise<Buffer> {
+    return this.notebook.readInkPDF(projectId, chatId, revision);
+  }
+
+  async linkChatFile(
+    projectId: string,
+    chatId: string,
+    reference: ChatFileReference,
+  ): Promise<ChatFileReference[] | undefined> {
+    const files = await this.notebook.change((chats) => {
+      const chat = findChat(chats, projectId, chatId);
+      const files = chat.files ?? [];
+      if (files.some((item) => isDeepStrictEqual(item, reference)))
+        return files;
+      if (files.length >= MAX_CHAT_FILES) return;
+      chat.files = [...files, reference];
+      return chat.files;
+    });
+    if (files) this.notifyChanged(projectId);
+    return files;
   }
 
   async createFileChat(
@@ -607,6 +653,7 @@ export class ChatService {
     passages: unknown = [],
     rawOptions: unknown = { lookupEnabled: false },
     image?: Buffer,
+    inkPage?: ChatInkPage,
   ): Promise<boolean> {
     if (typeof requestId !== 'string' || !requestId || requestId.length > 128)
       throw new Error('Invalid request ID.');
@@ -645,6 +692,7 @@ export class ChatService {
         if (
           existing.question !== question ||
           existing.imageId !== imageId ||
+          !isDeepStrictEqual(existing.inkPage, inkPage) ||
           !isDeepStrictEqual(
             existing.jobs[0]?.skillIds ?? [],
             options.skillIds,
@@ -664,6 +712,17 @@ export class ChatService {
           );
         return false;
       }
+      if (
+        inkPage &&
+        !(await this.notebook.hasInkPDF(
+          project.id,
+          conversationId,
+          inkPage.revision,
+        ))
+      )
+        throw new MissingChatInkError(
+          'This drawing revision is unavailable in the chat.',
+        );
       const prepared = prepareContext(
         {
           question,
@@ -690,6 +749,7 @@ export class ChatService {
         id: randomUUID(),
         question,
         ...(imageId ? { imageId } : {}),
+        ...(inkPage ? { inkPage } : {}),
         ...(savedExcerpts.length ? { excerpts: savedExcerpts } : {}),
         ...(savedPassages.length ? { passages: savedPassages } : {}),
         jobs: [
