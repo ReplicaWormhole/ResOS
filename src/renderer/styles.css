@@ -632,6 +632,20 @@ article[data-role='user'] > .chat-rich > :last-child {
   object-fit: contain;
 }
 
+.chat-table {
+  overflow-x: auto;
+}
+
+.chat-table table {
+  border-collapse: collapse;
+}
+
+.chat-table th,
+.chat-table td {
+  border: 1px solid GrayText;
+  padding: 6px 9px;
+}
+
 .chat-rich p {
   white-space: pre-wrap;
 }

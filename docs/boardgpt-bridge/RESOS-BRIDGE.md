@@ -80,3 +80,7 @@ questions are answered on desktop. Escalation approvals require a desktop
 decision. A project write grant can decline a displayed approval but cannot
 approve escalation. An enrolled client without opt-in receives the earlier
 snapshot and SSE shape.
+
+### Conversation activity and PDF revalidation
+
+Conversation list entries may include `lastActivity` in Unix seconds. Authorized PDF reads emit a strong SHA-256 `ETag` and return 304 for an exact `If-None-Match` match after applying the usual read checks.

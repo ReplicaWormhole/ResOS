@@ -487,6 +487,25 @@ test('Bridge PDF reads are scoped, bounded, and confined to regular project file
   assert.equal(recovered.headers.get('content-type'), 'application/pdf');
   assert.equal(recovered.headers.get('cache-control'), 'no-store');
   assert.deepEqual(Buffer.from(await recovered.arrayBuffer()), pdf);
+  const etag = recovered.headers.get('etag');
+  assert.match(etag, /^"[0-9a-f]{64}"$/);
+  const conditional = { ...headers, 'If-None-Match': etag };
+  assert.equal((await fetch(valid, { headers: conditional })).status, 304);
+  assert.equal(
+    (await fetch(url(denied.id, 'paper + draft.PDF'), { headers: conditional }))
+      .status,
+    404,
+  );
+  assert.equal(
+    (await fetch(url(project.id, 'link.pdf'), { headers: conditional })).status,
+    404,
+  );
+  const updated = Buffer.from('%PDF-1.4\nupdated fixture');
+  await writeFile(join(root, 'paper + draft.PDF'), updated);
+  const modified = await fetch(valid, { headers: conditional });
+  assert.equal(modified.status, 200);
+  assert.notEqual(modified.headers.get('etag'), etag);
+  assert.deepEqual(Buffer.from(await modified.arrayBuffer()), updated);
 });
 
 test('Bridge downloads and document writes enforce project scope and preserve conflicting files', async (t) => {
@@ -1309,6 +1328,10 @@ test('Bridge links allowed repositories and creates retryable, project-scoped ch
     (await reopened.create(project.id, body.id)).title,
     renamed.title,
   );
+  const [active] = await (await request(chatPath(project.id))).json();
+  assert.equal(active.id, saved.id);
+  assert.ok(Number.isFinite(active.lastActivity));
+  assert.ok(Math.abs(active.lastActivity - Date.now() / 1000) < 60);
   assert.equal((await reopened.list(project.id)).length, 1);
 });
 

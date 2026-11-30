@@ -1,6 +1,8 @@
 import katex from 'katex';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import type { Nodes } from 'mdast';
+import { gfmTable } from 'micromark-extension-gfm-table';
+import { gfmTableFromMarkdown } from 'mdast-util-gfm-table';
 
 interface Span {
   start: number;
@@ -103,6 +105,9 @@ function mathSpans(source: string, ignored: Span[]): MathSpan[] {
 
 const blockTags: Partial<Record<Nodes['type'], string>> = {
   paragraph: 'p',
+  table: 'table',
+  tableRow: 'tr',
+  tableCell: 'td',
   strong: 'strong',
   emphasis: 'em',
   blockquote: 'blockquote',
@@ -115,7 +120,11 @@ const blockTags: Partial<Record<Nodes['type'], string>> = {
 
 export function renderRichText(source: string, marks: readonly Span[] = []) {
   const ignored: Span[] = [];
-  const original = fromMarkdown(source);
+  const options = {
+    extensions: [gfmTable()],
+    mdastExtensions: [gfmTableFromMarkdown()],
+  };
+  const original = fromMarkdown(source, options);
   walk(original, (node) => {
     const span = offsets(node);
     if (span && ['inlineCode', 'code', 'html'].includes(node.type))
@@ -248,6 +257,26 @@ export function renderRichText(source: string, marks: readonly Span[] = []) {
       return;
     }
     if (node.type === 'definition') return;
+    if (node.type === 'table') {
+      const container = document.createElement('div');
+      container.className = 'chat-table';
+      const table = document.createElement('table');
+      const head = table.createTHead();
+      const body = table.createTBody();
+      node.children.forEach((row, index) => {
+        const target = (index === 0 ? head : body).insertRow();
+        row.children.forEach((cell, column) => {
+          const element = document.createElement(index === 0 ? 'th' : 'td');
+          const alignment = node.align?.[column];
+          if (alignment) element.style.textAlign = alignment;
+          for (const child of cell.children) render(child, element);
+          target.append(element);
+        });
+      });
+      container.append(table);
+      parent.append(container);
+      return;
+    }
     if (node.type === 'html' && span)
       return addLeaf(parent, span, source.slice(span.start, span.end));
     if ((node.type === 'image' || node.type === 'imageReference') && span) {
@@ -291,7 +320,7 @@ export function renderRichText(source: string, marks: readonly Span[] = []) {
     }
     if (container !== parent) parent.append(container);
   }
-  render(math.length ? fromMarkdown(protectedSource) : original, root);
+  render(math.length ? fromMarkdown(protectedSource, options) : original, root);
 
   function selection(range: Range): Span | undefined {
     if (

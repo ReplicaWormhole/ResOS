@@ -31,7 +31,7 @@ flowchart TD
 | M02 · IDE | IDE-01, IDE-02 | Edit files from two projects and pass stale-save, unsaved-buffer, and workspace-confinement checks. Exercise the desktop editor by keyboard. |
 | M03 · Durable chat | PROJ-02, CHAT-01 | Decide prototype import scope and record the storage choice. Use two temporary projects and a fake streaming runtime to verify persistence, folder relocation, and job isolation across UI switches. |
 | M04 · Codex | JOB-01, JOB-02, CTX-01 | Run deterministic tests for queueing, permissions, restart, retry, and context isolation. Verify one real Codex turn locally and record the CLI version. Ancestry tests gain branch and attachment fixtures in M05 and M06. |
-| M05 · Chat passages | CHAT-02, CHAT-03, CHAT-04 | Verify repeated selections, formula selection, historical revisions, nested navigation, and correct context after a revision or retry. |
+| M05 · Chat passages | CHAT-02, CHAT-03, CHAT-04 | Verify repeated selections, formula selection, Markdown tables with TeX cells, historical revisions, nested navigation, and correct context after a revision or retry. |
 | M06 · File excerpts | FILE-01, FILE-02 | Ask about an unsaved selection, then edit or remove the file. Reopen the chat and verify the original excerpt and its use in a later turn. |
 | M07 · Release | REL-01 | Test install and launch on a clean supported Linux desktop. Restore a sample backup. If import is in scope, migrate a copy of prototype data and verify IDs, revisions, and links. Produce the versioned package and checksum. |
 

@@ -113,3 +113,13 @@ steering an already scoped project-write run. Desktop Agent runs with
 potential escalation retain desktop steering and question control. A
 paired client with a project write grant can decline a pending approval.
 Approving escalation and answering secret questions stay on desktop.
+
+### Chat activity and PDF revalidation
+
+Conversation lists expose optional `lastActivity` timestamps in Unix seconds
+from saved run submission, start, and completion times. BoardGPT applies
+discussion activity to its ancestor chats.
+
+PDF responses carry a strong SHA-256 `ETag`. An exact `If-None-Match` match
+returns 304 after authenticating and reading the contained PDF. Older clients
+continue to receive the file bytes.

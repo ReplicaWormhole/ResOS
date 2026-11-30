@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import {
   validSettingId,
   validateModelSelection,
@@ -962,7 +962,19 @@ export class BridgeServer {
             const bytes = isPDF
               ? await readPDF(project.root, path)
               : await downloadFile(project.root, path);
+            const etag = isPDF
+              ? '"' + createHash('sha256').update(bytes).digest('hex') + '"'
+              : undefined;
+            if (etag && request.headers['if-none-match'] === etag) {
+              response.writeHead(304, {
+                ETag: etag,
+                'Cache-Control': 'no-store',
+              });
+              response.end();
+              return;
+            }
             response.writeHead(200, {
+              ...(etag ? { ETag: etag } : {}),
               'Content-Type': isPDF
                 ? 'application/pdf'
                 : 'application/octet-stream',
@@ -995,11 +1007,27 @@ export class BridgeServer {
         send(
           response,
           200,
-          conversations.map(({ id, title, source }) => ({
-            id,
-            title,
-            ...(source ? { parentId: source.conversationId } : {}),
-          })),
+          conversations.map(({ id, title, source, turns }) => {
+            let latest = 0;
+            for (const turn of turns) {
+              for (const job of turn.jobs) {
+                for (const date of [
+                  job.submittedAt,
+                  job.startedAt,
+                  job.finishedAt,
+                ]) {
+                  const time = date ? Date.parse(date) : NaN;
+                  if (Number.isFinite(time)) latest = Math.max(latest, time);
+                }
+              }
+            }
+            return {
+              id,
+              title,
+              ...(source ? { parentId: source.conversationId } : {}),
+              ...(latest ? { lastActivity: latest / 1_000 } : {}),
+            };
+          }),
         );
         return;
       }
