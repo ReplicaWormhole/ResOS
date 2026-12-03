@@ -225,7 +225,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (scoped) {
         assert.ok(flags.includes('mcp_servers.fixture.enabled=false'));
         assert.ok(
-          flags.includes(ask ? 'web_search="live"' : 'web_search="disabled"'),
+          flags.includes(
+            threadApprovalPolicy === 'never'
+              ? 'web_search="live"'
+              : 'web_search="disabled"',
+          ),
         );
       }
       assert.equal(params.approvalsReviewer, 'user');
@@ -260,7 +264,10 @@ for await (const line of createInterface({ input: process.stdin })) {
         });
       else
         assert.deepEqual(params.sandboxPolicy.writableRoots, [process.cwd()]);
-      assert.equal(params.sandboxPolicy.networkAccess, false);
+      assert.equal(
+        params.sandboxPolicy.networkAccess,
+        !ask && threadApprovalPolicy === 'never',
+      );
       assert.equal(params.approvalPolicy, threadApprovalPolicy);
       if (!ask) {
         assert.equal(params.sandboxPolicy.excludeTmpdirEnvVar, true);

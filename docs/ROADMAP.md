@@ -68,3 +68,4 @@ are made. M01 records build, packaging, and supported Linux targets.
 | BoardGPT annotated chat context | CHAT-09 | Verify chat-scoped PDF updates and immutable run references via the bridge. |
 | BoardGPT project file moves | CHAT-10 | Verify authorized renames and moves with containment and stale-source checks. |
 | BoardGPT live controls | BRIDGE-02 | Publish the optional wire contract and fixture in this repository. Check reconnects, input and scope rejection, and the original wire shape. Verify on an available paired iPad. |
+| BoardGPT Agent networking | BRIDGE-03 | Verify live web search and shell networking on Linux, and confirm project write containment and denial of escalation. |

@@ -168,7 +168,10 @@ export class CodexRuntime implements ChatRuntime {
     const open = (overrides: readonly string[]) =>
       this.connect(cwd, overrides, experimental, controls.signal);
     if (!controls.settings) return open([]);
-    const webSearch = controls.settings.mode === 'ask' ? 'live' : 'disabled';
+    const webSearch =
+      controls.settings.mode === 'ask' || controls.settings.projectWriteOnly
+        ? 'live'
+        : 'disabled';
     const overrides = [
       ...scopedOverrides,
       'web_search=' + JSON.stringify(webSearch),
@@ -542,7 +545,7 @@ export class CodexRuntime implements ChatRuntime {
           : {
               type: 'workspaceWrite',
               writableRoots: [request.cwd],
-              networkAccess: false,
+              networkAccess: settings?.projectWriteOnly === true,
               excludeTmpdirEnvVar: true,
               excludeSlashTmp: true,
             },

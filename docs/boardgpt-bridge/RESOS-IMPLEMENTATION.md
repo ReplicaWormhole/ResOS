@@ -53,9 +53,10 @@ returns the existing project for an already registered repository.
 For project-scoped Codex edits, set `RESOS_BRIDGE_WRITE_ROOTS` to a
 colon-separated list of approved directories. As configured by the desktop
 service, the owner pairing can request write runs for registered projects
-under those roots. Ask stays the default. Remote writes disable command
-network access and permission escalation. The iPad can stop its write run
-from the originating conversation.
+under those roots. Ask stays the default. Agent runs can use live web search
+and shell networking. Shell writes stay inside the project, and permission
+escalation is disabled. The iPad can stop its write run from the originating
+conversation.
 
 The folder picker lists folders inside the configured
 `RESOS_BRIDGE_REPO_ROOT` and can link ordinary folders. To allow creating
